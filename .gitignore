@@ -1,0 +1,9 @@
+# Data runtime: upload, klip hasil proses, output, database
+/data/
+
+# Hasil build
+/bin/
+*.exe
+
+# Rahasia lokal (API key, dll.)
+.env
