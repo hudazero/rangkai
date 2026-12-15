@@ -265,3 +265,40 @@ func TestFailOutputWithStaleRevRequeues(t *testing.T) {
 		t.Fatalf("status %q error %q subtitles %v; ingin antri ulang", got.Status, got.Error, got.Subtitles)
 	}
 }
+
+// RetryTranscriptIf hanya mengantrikan ulang bila klip masih sama dengan
+// yang diperiksa; bila tidak, transkrip dibiarkan utuh.
+func TestRetryTranscriptIf(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+	p := mustProject(t, st)
+	voice := mustClip(t, st, p.ID, SegmentHook)
+	mustReady(t, st, voice.ID, ClipMedia{HasAudio: true})
+	if _, err := st.QueueTranscripts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c, _, _ := st.ClaimTranscript(ctx)
+	if _, err := st.FinishTranscript(ctx, c.ID, "id", []subtitle.Segment{{Start: 0, End: 1, Text: "Halo"}}); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	if _, err := st.RetryTranscriptIf(ctx, voice.ID, func(now Clip) bool {
+		calls++
+		return false
+	}); !errors.Is(err, ErrTranscriptChanged) {
+		t.Fatalf("basis beda: err %v", err)
+	}
+	if c, _ = st.GetClip(ctx, voice.ID); calls != 1 || c.TranscriptStatus != TranscriptDone || c.TranscriptSegments[0].Text != "Halo" {
+		t.Fatalf("transkrip berubah walau basis beda: %+v (cek %d kali)", c, calls)
+	}
+	if _, err := st.RetryTranscriptIf(ctx, 999, func(Clip) bool { return true }); !errors.Is(err, ErrNotFound) {
+		t.Errorf("klip hilang: err %v", err)
+	}
+	c, err := st.RetryTranscriptIf(ctx, voice.ID, func(now Clip) bool { return now.TranscriptSegments[0].Text == "Halo" })
+	if err != nil || c.TranscriptStatus != TranscriptQueued {
+		t.Fatalf("basis sama: %q err %v", c.TranscriptStatus, err)
+	}
+	if _, err := st.RetryTranscriptIf(ctx, voice.ID, func(Clip) bool { return true }); !errors.Is(err, ErrTranscriptBusy) {
+		t.Errorf("ulang saat masih antri: err %v", err)
+	}
+}

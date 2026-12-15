@@ -9,6 +9,10 @@ import (
 	"strings"
 )
 
+// LoadDotEnv adalah loadDotEnv untuk pemakai di luar paket ini (eval).
+// Environment asli tetap menang dan file yang tidak ada bukan error.
+func LoadDotEnv(path string) error { return loadDotEnv(path) }
+
 // loadDotEnv membaca file berformat .env (KEY=VALUE per baris) dan mengisi
 // environment variable yang belum di-set. Environment asli selalu menang,
 // jadi nilai dari shell atau Dokploy tidak tertimpa. File yang tidak ada

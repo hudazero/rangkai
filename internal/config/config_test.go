@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -128,6 +129,21 @@ func TestLoadAI(t *testing.T) {
 		}
 	})
 
+	t.Run("error url tidak membocorkan nilai", func(t *testing.T) {
+		unsetForTest(t, keys...)
+		t.Setenv("RANGKAI_LLM_MODEL", "cx/gpt-6-luna")
+		for _, raw := range []string{
+			"ftp://admin:rahasia@ai.contoh.com/v1",
+			"ai.contoh.com/v1?key=rahasia",
+			"http://admin:rahasia@ai.contoh.com:port/v1",
+		} {
+			t.Setenv("RANGKAI_AI_BASE_URL", raw)
+			if _, err := loadAI(); err == nil || strings.Contains(err.Error(), "rahasia") {
+				t.Errorf("%s: err = %v, mau error tanpa nilainya", raw, err)
+			}
+		}
+	})
+
 	t.Run("tanpa model", func(t *testing.T) {
 		unsetForTest(t, keys...)
 		t.Setenv("RANGKAI_AI_BASE_URL", "http://127.0.0.1:20128/v1")
@@ -135,4 +151,59 @@ func TestLoadAI(t *testing.T) {
 			t.Fatal("seharusnya error bila tidak ada model sama sekali")
 		}
 	})
+}
+
+func TestAILogBaseURL(t *testing.T) {
+	cases := []struct{ raw, want string }{
+		{"http://127.0.0.1:20128/v1", "http://127.0.0.1:20128"},
+		{"https://ai.contoh.com/v1", "https://ai.contoh.com"},
+		{"http://[::1]:20128/v1", "http://[::1]:20128"},
+		{"https://admin:rahasia@ai.contoh.com:8443/v1", "https://ai.contoh.com:8443"},
+		{"https://rahasia@ai.contoh.com/v1", "https://ai.contoh.com"},
+		{"https://ai.contoh.com/v1?key=rahasia", "https://ai.contoh.com"},
+		{"https://ai.contoh.com?key=rahasia#rahasia", "https://ai.contoh.com"},
+		{"https://ai.contoh.com/rahasia/v1", "https://ai.contoh.com"},
+		{"http://admin:rahasia@ai.contoh.com:port/v1", "tidak sah"},
+		{"http://%zz/rahasia", "tidak sah"},
+		{"ai.contoh.com/rahasia", "tidak sah"},
+		{"ftp://rahasia/v1", "tidak sah"},
+		{"http:///rahasia", "tidak sah"},
+	}
+	for _, c := range cases {
+		var log strings.Builder
+		slog.New(slog.NewJSONHandler(&log, nil)).Info("AI aktif", "ai", AI{BaseURL: c.raw, LLMModel: "m"})
+		var line struct {
+			AI struct {
+				BaseURL string `json:"base_url"`
+			} `json:"ai"`
+		}
+		if err := json.Unmarshal([]byte(log.String()), &line); err != nil {
+			t.Fatal(err)
+		}
+		if line.AI.BaseURL != c.want || strings.Contains(log.String(), "rahasia") {
+			t.Errorf("base URL %q dicatat sebagai %s, mau %q", c.raw, log.String(), c.want)
+		}
+	}
+}
+
+func TestAllowedHosts(t *testing.T) {
+	cases := []struct {
+		env, addr string
+		want      []string
+	}{
+		{"", "127.0.0.1:8080", nil},
+		{"", "0.0.0.0:8080", nil},
+		{"", ":8080", nil},
+		{"", "rangkai.lan:8080", []string{"rangkai.lan"}},
+		{"Rangkai.Example.com, .dokploy.host:443 [::1]:80", "0.0.0.0:8080",
+			[]string{"rangkai.example.com", ".dokploy.host", "::1"}},
+		{"*", "127.0.0.1:8080", []string{"*"}},
+		{"contoh.com.", "[::1]:8080", []string{"contoh.com"}},
+	}
+	for _, c := range cases {
+		got := allowedHosts(c.env, c.addr)
+		if strings.Join(got, "|") != strings.Join(c.want, "|") {
+			t.Errorf("allowedHosts(%q, %q) = %q, ingin %q", c.env, c.addr, got, c.want)
+		}
+	}
 }

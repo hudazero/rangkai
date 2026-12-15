@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"rangkai/internal/ai"
+	"rangkai/internal/media"
 	"rangkai/internal/score"
 	"rangkai/internal/store"
 )
@@ -35,11 +36,12 @@ const (
 	// membaca database. Tidak langsung di tick berikutnya supaya database
 	// yang bermasalah tidak dipindai (dan dicatat ke log) tiap 3 detik.
 	scoreScanRetry = 30 * time.Second
-	// maxPairTempFails adalah berapa kali berturut-turut satu pasangan boleh
-	// gagal karena AI terlalu lama menjawab atau server AI error sebelum
-	// dicatat gagal. Tanpa batas ini pasangan yang selalu gagal dicoba ulang
-	// tanpa akhir. Error server selain batas waktu hanya dihitung bila ada
-	// bukti layanan sehat untuk pasangan lain (lihat handleScoreError).
+	// maxPairTempFails adalah berapa kali berturut-turut satu job (pasangan
+	// atau slot) boleh gagal karena AI terlalu lama menjawab atau server AI
+	// error sebelum dicatat gagal. Tanpa batas ini job yang selalu gagal
+	// dicoba ulang tanpa akhir. Error server selain batas waktu hanya
+	// dihitung bila ada bukti layanan sehat untuk job lain (lihat
+	// handleScoreError).
 	maxPairTempFails = 3
 	// maxScoreErrRunes membatasi panjang pesan gagal yang disimpan.
 	maxScoreErrRunes = 300
@@ -55,21 +57,20 @@ const (
 	reasonSaveFailed  = "gagal menyimpan hasil penilaian ke database. Dicoba lagi tiap 2 menit."
 )
 
-// pairFail mencatat kegagalan sementara berturut-turut satu pasangan.
-// Pasangan yang tercatat dipindah ke belakang antrian (deferFailing),
+// pairFail mencatat kegagalan sementara berturut-turut satu job (pasangan
+// atau slot). Job yang tercatat dipindah ke belakang antriannya (deferKeys),
 // walaupun n masih 0.
 type pairFail struct {
-	// n adalah jumlah kegagalan yang dihitung ke pasangan ini; dicatat gagal
+	// n adalah jumlah kegagalan yang dihitung ke job ini; dicatat gagal
 	// bila mencapai maxPairTempFails.
 	n int
-	// answers adalah nilai Worker.scoreAnswers saat pasangan ini terakhir
-	// gagal. Bila berbeda saat gagal lagi, AI sempat menjawab pasangan lain
-	// di antaranya.
+	// answers adalah nilai Worker.scoreAnswers saat job ini terakhir gagal.
+	// Bila berbeda saat gagal lagi, AI sempat menjawab job lain di antaranya.
 	answers uint64
 }
 
-// wakeScore menandai antrian pasangan perlu dipindai ulang dan membangunkan
-// goroutine penilaian tanpa menunggu jeda polling.
+// wakeScore menandai antrian pasangan dan slot perlu dipindai ulang dan
+// membangunkan goroutine penilaian tanpa menunggu jeda polling.
 func (w *Worker) wakeScore() {
 	w.scoreDirty.Store(true)
 	select {
@@ -78,22 +79,25 @@ func (w *Worker) wakeScore() {
 	}
 }
 
-// nextScore menilai satu pasangan klip. Antrian pasangan disimpan di memori
-// dan hanya dipindai ulang dari database bila ada sinyal Wake atau setelah
-// scoreRescan saat antrian kosong, supaya polling saat menganggur tidak
-// menjalankan query. Mengembalikan false bila antrian kosong, penilaian
-// sedang dijeda, atau ctx dibatalkan.
+// nextScore mengerjakan satu job AI: urutan lanjutan satu slot bila ada
+// (didahulukan supaya saran cepat muncul, kecuali semua slot sedang gagal
+// sementara), selain itu satu pasangan klip. Kedua antrian disimpan di memori dan hanya dipindai ulang dari
+// database bila ada sinyal Wake atau setelah scoreRescan saat keduanya
+// kosong, supaya polling saat menganggur tidak menjalankan query.
+// Mengembalikan false bila antrian kosong, penilaian sedang dijeda, atau ctx
+// dibatalkan.
 func (w *Worker) nextScore(ctx context.Context) bool {
 	if w.ScorePaused() != "" {
 		return false
 	}
-	if w.scoreDirty.Swap(false) || (len(w.scoreJobs) == 0 && time.Since(w.scoreScanAt) >= scoreRescan) {
-		jobs, err := w.scanPairs(ctx)
+	if w.scoreDirty.Swap(false) ||
+		(len(w.visionJobs) == 0 && len(w.rankJobs) == 0 && len(w.scoreJobs) == 0 && time.Since(w.scoreScanAt) >= scoreRescan) {
+		ranks, pairs, err := w.scanAI(ctx)
 		w.scoreScanAt = time.Now()
 		if err != nil {
-			w.scoreJobs = nil
+			w.rankJobs, w.scoreJobs, w.visionJobs = nil, nil, nil
 			if ctx.Err() == nil {
-				w.log.Error("gagal memindai pasangan klip; dicoba lagi sebentar lagi", "err", err)
+				w.log.Error("gagal memindai klip untuk penilaian AI; dicoba lagi sebentar lagi", "err", err)
 				// Sinyal Wake sudah terpakai. Majukan jadwal pindai ulang
 				// (syarat scoreRescan di atas) supaya terjadi sekitar
 				// scoreScanRetry lagi, bukan 5 menit lagi dan bukan di
@@ -102,72 +106,143 @@ func (w *Worker) nextScore(ctx context.Context) bool {
 			}
 			return false
 		}
-		w.scoreJobs = w.deferFailing(jobs)
+		// Kunci slot dan pasangan tidak bertabrakan (isi hash-nya berbeda),
+		// jadi satu map tempFails cukup untuk keduanya.
+		live := make(map[string]bool, len(ranks)+len(pairs))
+		for _, j := range ranks {
+			live[j.Key] = true
+		}
+		for _, j := range pairs {
+			live[j.Key] = true
+		}
+		if len(w.visionJobs) == 0 {
+			w.pruneTempFails(live)
+		}
+		w.rankJobs = deferKeys(ranks, func(j score.RankJob) string { return j.Key }, w.tempFails)
+		w.scoreJobs = deferKeys(pairs, func(j score.Job) string { return j.Key }, w.tempFails)
 	}
-	if len(w.scoreJobs) == 0 {
+	// Slot yang sedang gagal sementara sudah dipindah ke belakang
+	// antriannya; bila kepala antrian slot pun sedang gagal, berarti semua
+	// slot gagal, jadi pasangan dikerjakan dulu. Tanpa ini slot yang terus
+	// gagal menahan semua pasangan, dan tidak ada jawaban pasangan yang bisa
+	// menjadi bukti layanan sehat (lihat handleScoreError).
+	rankFirst := len(w.rankJobs) > 0
+	if rankFirst && len(w.scoreJobs) > 0 {
+		_, failing := w.tempFails[w.rankJobs[0].Key]
+		rankFirst = !failing
+	}
+	switch {
+	case rankFirst:
+		job := w.rankJobs[0]
+		w.rankJobs = w.rankJobs[1:]
+		w.rankOne(ctx, job)
+		if w.rankChanged && len(w.rankJobs) == 0 {
+			w.scoreDirty.Store(true)
+		}
+	case len(w.scoreJobs) > 0:
+		job := w.scoreJobs[0]
+		w.scoreJobs = w.scoreJobs[1:]
+		w.scoreOne(ctx, job)
+	case len(w.visionJobs) > 0:
+		job := w.visionJobs[0]
+		w.visionJobs = w.visionJobs[1:]
+		w.describeOne(ctx, job)
+		if len(w.visionJobs) == 0 || w.visionOff || time.Now().Before(w.visionRetry) {
+			w.scoreDirty.Store(true)
+		}
+	default:
 		return false
 	}
-	job := w.scoreJobs[0]
-	w.scoreJobs = w.scoreJobs[1:]
-	w.scoreOne(ctx, job)
 	return ctx.Err() == nil && w.ScorePaused() == ""
 }
 
-// scanPairs mengumpulkan pasangan yang perlu dinilai dari semua proyek,
-// proyek terbaru dulu. Aturan pasangan mana yang perlu dinilai ada di
-// score.Build supaya sama persis dengan yang ditampilkan API.
-func (w *Worker) scanPairs(ctx context.Context) ([]score.Job, error) {
-	version := w.opts.Scorer.ScoreVersion()
-	projects, err := w.store.ListProjects(ctx)
+// scanAI mengumpulkan slot yang perlu diurutkan dan pasangan yang perlu
+// dinilai dari proyek yang memenuhi syarat penilaian AI, proyek terbaru
+// dulu. Syaratnya (store.ListAIProjects): proyek sudah disusun lewat tombol
+// "Susun kombinasi", atau sudah punya output (perilaku lama untuk proyek
+// yang pernah dirender). Proyek yang belum disusun dan belum dirender tidak
+// memanggil AI sama sekali. Dalam proyek yang memenuhi syarat, pasangan
+// diturunkan dari klip, bukan dari output. Aturan mana yang perlu dinilai ada
+// di score.Build supaya sama persis dengan yang ditampilkan API.
+func (w *Worker) scanAI(ctx context.Context) (ranks []score.RankJob, pairs []score.Job, err error) {
+	w.visionJobs = nil
+	w.rankChanged = false
+	vision := w.describer != nil && !w.visionOff && !time.Now().Before(w.visionRetry)
+	pairVersion := w.opts.Scorer.ScoreVersion()
+	rankVersion := w.opts.Scorer.RankVersion()
+	projects, err := w.store.ListAIProjects(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var jobs []score.Job
 	for _, p := range projects {
-		outputs, err := w.store.ListOutputs(ctx, p.ID)
-		if err != nil {
-			return nil, err
-		}
-		if len(outputs) == 0 {
-			continue
-		}
 		clips, err := w.store.ListClips(ctx, p.ID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		if vision {
+			for _, c := range clips {
+				if c.Status != store.ClipReady || !score.Planned(c) || c.DurationSec <= 0 {
+					continue
+				}
+				if v, skip := w.visionSkip[c.ID]; skip && v == c.MediaRevision {
+					continue
+				}
+				if _, ok := score.Visual(c, pairVersion); !ok {
+					w.visionJobs = append(w.visionJobs, visionJob{p.ID, c.ID, c.MediaRevision, c.DurationSec, p.FPS, c.BlackStart || c.FrozenEnd})
+				}
+			}
+			if len(w.visionJobs) > 0 {
+				break
+			}
 		}
 		saved, err := w.store.ListPairScores(ctx, p.ID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		jobs = append(jobs, score.Build(version, clips, outputs, saved).Jobs...)
+		slots, err := w.store.ListSlotRanks(ctx, p.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		sum := score.Build(score.Input{
+			PairVersion: pairVersion,
+			RankVersion: rankVersion,
+			Clips:       clips,
+			Pairs:       saved,
+			Ranks:       slots,
+		})
+		ranks = append(ranks, sum.RankJobs...)
+		pairs = append(pairs, sum.Jobs...)
 	}
-	return jobs, nil
+	return ranks, pairs, nil
 }
 
-// deferFailing memindahkan pasangan yang sedang gagal sementara (tercatat di
-// tempFails) ke belakang antrian tanpa mengubah urutan relatif lainnya,
-// supaya satu pasangan bermasalah tidak selalu dinilai pertama setelah jeda
-// dan menahan pasangan lain. Hitungan untuk kunci yang tidak lagi perlu
-// dinilai (sudah tersimpan, teksnya berubah, atau klipnya dihapus) dibuang
-// supaya map tidak tumbuh tanpa batas.
-func (w *Worker) deferFailing(jobs []score.Job) []score.Job {
-	if len(w.tempFails) == 0 {
-		return jobs
-	}
-	live := make(map[string]bool, len(jobs))
-	ready := make([]score.Job, 0, len(jobs))
-	var failing []score.Job
-	for _, j := range jobs {
-		live[j.Key] = true
-		if _, ok := w.tempFails[j.Key]; ok {
-			failing = append(failing, j)
-		} else {
-			ready = append(ready, j)
-		}
-	}
+// pruneTempFails membuang hitungan gagal sementara untuk kunci yang tidak
+// lagi perlu dinilai (sudah tersimpan, teksnya berubah, atau klipnya
+// dihapus), supaya map tidak tumbuh tanpa batas. live berisi kunci semua job
+// di kedua antrian hasil pindai terakhir.
+func (w *Worker) pruneTempFails(live map[string]bool) {
 	for k := range w.tempFails {
 		if !live[k] {
 			delete(w.tempFails, k)
+		}
+	}
+}
+
+// deferKeys memindahkan job yang sedang gagal sementara (kuncinya tercatat
+// di tempFails) ke belakang antrian tanpa mengubah urutan relatif lainnya,
+// supaya satu job bermasalah tidak selalu dikerjakan pertama setelah jeda dan
+// menahan job lain. Tidak menghapus apa pun dari tempFails.
+func deferKeys[T any](jobs []T, key func(T) string, tempFails map[string]pairFail) []T {
+	if len(tempFails) == 0 {
+		return jobs
+	}
+	ready := make([]T, 0, len(jobs))
+	var failing []T
+	for _, j := range jobs {
+		if _, ok := tempFails[key(j)]; ok {
+			failing = append(failing, j)
+		} else {
+			ready = append(ready, j)
 		}
 	}
 	return append(ready, failing...)
@@ -202,27 +277,46 @@ func (w *Worker) scoreOne(ctx context.Context, job score.Job) {
 	// Antrian di memori bisa basi: proyek atau klip mungkin sudah dihapus
 	// sejak dipindai. Pasangan seperti itu dibuang tanpa memanggil AI supaya
 	// kuota tidak terbuang untuk hasil yang tidak akan tersimpan.
-	alive, err := w.clipsExist(ctx, job.From, job.To)
-	if err != nil {
-		if ctx.Err() == nil {
+	input := ai.PairInput{Kind: job.Kind, A: job.TextA, B: job.TextB, EndA: job.EndA, StartB: job.StartB}
+	if job.Direct && !w.visionOff {
+		a, b, err := w.store.VisionPair(ctx, job.From, job.To, job.RevA, job.RevB, ai.VisionVersion(w.opts.Scorer.ScoreVersion()))
+		if err != nil {
+			if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
+				w.pauseScoringFor(reasonSaveFailed, err)
+			}
+			return
+		}
+		if data, err := media.BoundaryJPEG(a, b); err == nil {
+			input.Boundary = ai.JPEGURL(data)
+		} else {
+			log.Warn("gambar sambungan tidak terbaca, memakai deskripsi visual")
+		}
+	} else if alive, err := w.clipsExist(ctx, job.From, job.To); err != nil || !alive {
+		if err != nil && ctx.Err() == nil {
 			log.Error("gagal memeriksa klip pasangan", "err", err)
 		}
 		return
 	}
-	if !alive {
-		log.Debug("pasangan dilewati: klip sudah dihapus")
-		return
-	}
-
 	callCtx, cancel := context.WithTimeout(ctx, scoreTimeout)
-	raw, err := w.opts.Scorer.ScorePair(callCtx, ai.PairInput{Kind: job.Kind, A: job.TextA, B: job.TextB})
+	raw, err := w.opts.Scorer.ScorePair(callCtx, input)
+	if input.Boundary != "" && (errors.Is(err, ai.ErrNoVision) || apiStatus(err) == http.StatusRequestEntityTooLarge) {
+		if errors.Is(err, ai.ErrNoVision) {
+			w.visionOff = true
+			w.scoreDirty.Store(true)
+			log.Info("model menolak gambar sambungan, memakai deskripsi")
+		}
+		input.Boundary = ""
+		raw, err = w.opts.Scorer.ScorePair(callCtx, input)
+	}
 	cancel()
 	if ctx.Err() != nil {
 		// Server dimatikan: pasangan ini akan dipindai lagi saat start.
 		return
 	}
 	if err != nil && !isPairInputError(err) {
-		w.handleScoreError(ctx, log, job, err)
+		w.handleScoreError(ctx, log, job.Key, "pasangan ini", func(msg string) bool {
+			return w.savePairScore(ctx, log, store.PairScore{FromClipID: job.From, ToClipID: job.To, InputKey: job.Key, Error: msg})
+		}, err)
 		return
 	}
 	// AI menjawab, walau mungkin menolak isi pasangan ini: bukti bahwa
@@ -239,7 +333,7 @@ func (w *Worker) scoreOne(ctx context.Context, job score.Job) {
 		return
 	}
 
-	iss := score.Check(job.Kind, raw, job.TextA, job.TextB)
+	iss := score.CheckPair(input, raw)
 	b, err := json.Marshal(iss)
 	if err != nil {
 		log.Error("gagal menyusun hasil penilaian AI", "err", err)
@@ -252,30 +346,33 @@ func (w *Worker) scoreOne(ctx context.Context, job score.Job) {
 	}
 }
 
-// handleScoreError memilah error AI untuk satu pasangan (ctx masih hidup).
-// Jawaban yang menolak isi pasangan sudah ditangani scoreOne.
+// handleScoreError memilah error AI untuk satu job dengan kunci key (ctx
+// masih hidup). what adalah subjek job di pesan dan log ("pasangan ini" atau
+// "urutan lanjutan klip ini"); saveFailed menyimpan job sebagai gagal dengan
+// pesan msg dan melaporkan apakah penyimpanan berjalan tanpa error. Jawaban
+// yang menolak isi job sudah ditangani pemanggil.
 //
 //   - konfigurasi salah (API key, model, atau alamat), dibatasi (429), atau
 //     gagal tersambung (koneksi ditolak, DNS, AI dimatikan): jeda tanpa
-//     dihitung ke pasangan, karena semua pasangan akan gagal sama;
+//     dihitung ke job, karena semua job akan gagal sama;
 //   - AI terlalu lama menjawab (batas waktu HTTP, scoreTimeout, HTTP 504,
-//     408, atau 524): selalu dihitung ke pasangan ini. Penyebabnya biasanya
-//     isi pasangan (teks panjang, model berputar-putar), dan setiap
-//     percobaan bisa menghabiskan token sampai batas waktunya, jadi harus
-//     dibatasi walaupun tidak ada pasangan lain untuk pembanding;
+//     408, atau 524): selalu dihitung ke job ini. Penyebabnya biasanya isi
+//     job (teks panjang, model berputar-putar), dan setiap percobaan bisa
+//     menghabiskan token sampai batas waktunya, jadi harus dibatasi walaupun
+//     tidak ada job lain untuk pembanding;
 //   - server AI error lainnya (500, 502, 503, ...): hanya dihitung bila ada
-//     bukti layanan sehat, yaitu AI menjawab pasangan lain sejak pasangan
-//     ini terakhir gagal (untuk gagal pertama: panggilan AI sebelumnya
-//     dijawab). Tanpa bukti itu error ini lebih mungkin gangguan seluruh
-//     layanan (router mati, kuota habis), yang tidak boleh membuat pasangan
-//     mana pun dicatat gagal. Percobaan ulangnya cepat dan murah.
+//     bukti layanan sehat, yaitu AI menjawab job lain sejak job ini terakhir
+//     gagal (untuk gagal pertama: panggilan AI sebelumnya dijawab). Tanpa
+//     bukti itu error ini lebih mungkin gangguan seluruh layanan (router
+//     mati, kuota habis), yang tidak boleh membuat job mana pun dicatat
+//     gagal. Percobaan ulangnya cepat dan murah.
 //
-// Pasangan yang gagal sementara, dihitung atau tidak, dipindah ke belakang
-// antrian (deferFailing) supaya tidak menahan pasangan lain. Di bawah
-// maxPairTempFails penilaian dijeda; setelahnya pasangan dicatat gagal dan
+// Job yang gagal sementara, dihitung atau tidak, dipindah ke belakang
+// antriannya (deferKeys) supaya tidak menahan job lain. Di bawah
+// maxPairTempFails penilaian dijeda; setelahnya job dicatat gagal dan
 // penilaian lanjut tanpa jeda. Baris gagal dinilai lagi setelah Render atau
 // restart.
-func (w *Worker) handleScoreError(ctx context.Context, log *slog.Logger, job score.Job, err error) {
+func (w *Worker) handleScoreError(ctx context.Context, log *slog.Logger, key, what string, saveFailed func(msg string) bool, err error) {
 	lastOK := w.scoreLastOK
 	w.scoreLastOK = false
 	if !isPairTempError(err) {
@@ -283,7 +380,7 @@ func (w *Worker) handleScoreError(ctx context.Context, log *slog.Logger, job sco
 		return
 	}
 
-	f, seen := w.tempFails[job.Key]
+	f, seen := w.tempFails[key]
 	healthy := lastOK
 	if seen {
 		healthy = w.scoreAnswers != f.answers
@@ -292,20 +389,100 @@ func (w *Worker) handleScoreError(ctx context.Context, log *slog.Logger, job sco
 	if healthy || isSlowAnswer(err) {
 		f.n++
 	}
-	w.tempFails[job.Key] = f
+	w.tempFails[key] = f
 	if f.n < maxPairTempFails {
-		log.Debug("penilaian AI gagal sementara untuk pasangan ini", "dihitung", f.n, "err", err)
+		log.Debug("penilaian AI gagal sementara untuk "+what, "dihitung", f.n, "err", err)
 		w.pauseScoring(err)
 		return
 	}
 
-	msg := fmt.Sprintf("Layanan AI gagal %d kali berturut-turut untuk pasangan ini: %s", f.n, err)
+	msg := fmt.Sprintf("Layanan AI gagal %d kali berturut-turut untuk %s: %s", f.n, what, err)
 	if ai.IsTimeout(err) {
-		msg = fmt.Sprintf("AI terlalu lama menjawab pasangan ini (%d kali berturut-turut).", f.n)
+		msg = fmt.Sprintf("AI terlalu lama menjawab %s (%d kali berturut-turut).", what, f.n)
 	}
-	log.Warn("pasangan dicatat gagal setelah gagal sementara berturut-turut", "kali", f.n, "err", err)
-	if w.savePairScore(ctx, log, store.PairScore{FromClipID: job.From, ToClipID: job.To, InputKey: job.Key, Error: shortenErr(msg)}) {
+	log.Warn(what+" dicatat gagal setelah gagal sementara berturut-turut", "kali", f.n, "err", err)
+	if saveFailed(shortenErr(msg)) {
+		delete(w.tempFails, key)
+	}
+}
+
+// rankOne mengurutkan semua kandidat satu slot dan menyimpan hasil yang
+// sudah divalidasi (score.CheckRank) dengan job.Key. Slot yang klip asal
+// atau salah satu kandidatnya sudah dihapus dilewati; pindai berikutnya
+// membuat job baru bila perlu. Jawaban yang tidak bisa dipakai disimpan
+// sebagai gagal; error AI lainnya dipilah oleh handleScoreError.
+func (w *Worker) rankOne(ctx context.Context, job score.RankJob) {
+	log := w.log.With("slot", job.From, "label", job.Label, "lanjutan", job.Next, "kandidat", len(job.Cands))
+
+	ids := make([]int64, 0, len(job.Cands)+1)
+	ids = append(ids, job.From)
+	texts := make([]string, len(job.Cands))
+	var openings []string
+	if job.End != "" {
+		openings = make([]string, len(job.Cands))
+	}
+	for i, c := range job.Cands {
+		ids = append(ids, c.ClipID)
+		texts[i] = c.Text
+		if openings != nil {
+			openings[i] = c.Opening
+		}
+	}
+	alive, err := w.clipsExist(ctx, ids...)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Error("gagal memeriksa klip slot", "err", err)
+		}
+		return
+	}
+	if !alive {
+		log.Debug("slot dilewati: klip sudah dihapus")
+		return
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, scoreTimeout)
+	raw, err := w.opts.Scorer.RankSlot(callCtx, ai.RankInput{Next: job.Next, Before: job.Before, Cands: texts, End: job.End, Openings: openings})
+	cancel()
+	if ctx.Err() != nil {
+		// Server dimatikan: slot ini akan dipindai lagi saat start.
+		return
+	}
+	save := func(r store.SlotRank) bool {
+		r.FromClipID, r.InputKey = job.From, job.Key
+		return w.saveSlotRank(ctx, log, r)
+	}
+	if err != nil && !isPairInputError(err) {
+		w.handleScoreError(ctx, log, job.Key, "urutan lanjutan klip ini", func(msg string) bool {
+			return save(store.SlotRank{Error: msg})
+		}, err)
+		return
+	}
+	// AI menjawab, walau jawabannya mungkin tidak bisa dipakai: bukti bahwa
+	// layanan sehat (lihat handleScoreError).
+	w.scoreAnswers++
+	w.scoreLastOK = true
+	if err != nil {
+		log.Warn("urutan lanjutan AI gagal untuk klip ini", "err", err)
+		if save(store.SlotRank{Error: shortenErr("Jawaban AI tidak bisa dipakai: " + err.Error())}) {
+			delete(w.tempFails, job.Key)
+		}
+		return
+	}
+
+	entries, st := score.CheckSlot(raw, job)
+	b, err := json.Marshal(entries)
+	if err != nil {
+		log.Error("gagal menyusun hasil urutan lanjutan AI", "err", err)
+		return
+	}
+	log.Debug("slot diurutkan AI", "mentah", st.Returned, "id_asing", st.Unknown, "dobel", st.Duplicate,
+		"tak_disebut", st.Missing, "diturunkan", st.Downgraded)
+	if save(store.SlotRank{Result: string(b)}) {
+		if job.End != "" {
+			w.rankChanged = true
+		}
 		delete(w.tempFails, job.Key)
+		w.clearScoreMsg()
 	}
 }
 
@@ -338,6 +515,23 @@ func (w *Worker) savePairScore(ctx context.Context, log *slog.Logger, ps store.P
 	}
 	if !saved {
 		log.Debug("hasil penilaian AI dibuang: klip sudah dihapus")
+	}
+	return true
+}
+
+// saveSlotRank menyimpan satu baris slot_ranks, dengan aturan yang sama
+// dengan savePairScore.
+func (w *Worker) saveSlotRank(ctx context.Context, log *slog.Logger, r store.SlotRank) bool {
+	saved, err := w.store.SaveSlotRank(ctx, r)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Error("gagal menyimpan urutan lanjutan AI", "err", err)
+			w.pauseScoringFor(reasonSaveFailed, err)
+		}
+		return false
+	}
+	if !saved {
+		log.Debug("hasil urutan lanjutan AI dibuang: klip asal sudah dihapus")
 	}
 	return true
 }
@@ -445,7 +639,7 @@ func (w *Worker) pauseScoringFor(reason string, err error) {
 	w.scoreMsg = msg
 	w.mu.Unlock()
 	w.scorePause.Store(time.Now().Add(scorePauseFor).UnixNano())
-	w.scoreJobs = nil
+	w.rankJobs, w.scoreJobs, w.visionJobs = nil, nil, nil
 	w.scoreDirty.Store(true)
 
 	// Pesan error dari package ai sudah bebas API key.

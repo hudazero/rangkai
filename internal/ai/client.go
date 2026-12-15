@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -39,6 +40,7 @@ type Client struct {
 	apiKey   string
 	sttModel string
 	llmModel string
+	basePath string
 	http     *http.Client
 	// backoff menentukan jeda sebelum percobaan ke-n (n mulai dari 1).
 	// Bisa diganti di tes supaya tidak menunggu.
@@ -62,9 +64,18 @@ func New(cfg config.AI, hc *http.Client) *Client {
 		apiKey:   cfg.APIKey,
 		sttModel: cfg.STTModel,
 		llmModel: cfg.LLMModel,
+		basePath: basePath(cfg.BaseURL),
 		http:     hc,
 		backoff:  defaultBackoff,
 	}
+}
+
+func basePath(base string) string {
+	u, err := url.Parse(base)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimRight(strings.TrimSuffix(strings.TrimRight(u.EscapedPath(), "/"), "/v1"), "/")
 }
 
 // STTEnabled melaporkan apakah transkrip suara bisa dipakai.
@@ -201,7 +212,7 @@ func (e *retryAfterError) Unwrap() error { return e.APIError }
 func (c *Client) send(ctx context.Context, method, path, contentType string, body io.Reader) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
-		return nil, fmt.Errorf("menyiapkan permintaan AI: %w", err)
+		return nil, fmt.Errorf("menyiapkan permintaan AI: %w", c.netError(err))
 	}
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "application/json")
@@ -233,7 +244,7 @@ func (c *Client) send(ctx context.Context, method, path, contentType string, bod
 // API key disamarkan lebih dulu, baru teksnya dipotong, supaya key yang
 // kebetulan berada di batas potong tidak tersisa sebagai potongan awalnya.
 func (c *Client) errorText(raw []byte) string {
-	return shorten(c.redactBody(errorMessage(raw)))
+	return shorten(Redact(c.redactBody(errorMessage(raw)), c.basePath))
 }
 
 // errorMessage mengambil pesan dari body error gaya OpenAI
@@ -269,10 +280,21 @@ func shorten(s string) string {
 
 // redact memastikan API key tidak ikut tampil walau server memantulkannya.
 func (c *Client) redact(s string) string {
-	if c.apiKey == "" {
-		return s
+	return Redact(s, c.apiKey)
+}
+
+// Redact mengganti setiap kemunculan utuh tiap rahasia di s dengan "***".
+// Rahasia kosong dilewati, jadi Redact(s) tanpa rahasia mengembalikan s apa
+// adanya. Paket lain (misalnya agen) memakainya sebagai lapis redaksi kedua
+// sebelum teks galat ditulis ke log, event, atau pesan alat.
+func Redact(s string, secrets ...string) string {
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		s = strings.ReplaceAll(s, secret, "***")
 	}
-	return strings.ReplaceAll(s, c.apiKey, "***")
+	return s
 }
 
 // minKeyTail adalah panjang terpendek awalan API key di ujung teks yang
@@ -306,11 +328,23 @@ func (c *Client) redactErr(err error) error {
 // API key disamarkan, dan batas waktu yang habis selalu cocok dengan
 // errors.Is(err, context.DeadlineExceeded), apa pun bentuk error aslinya.
 func (c *Client) netError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = &url.Error{Op: ue.Op, URL: urlOrigin(ue.URL), Err: ue.Err}
+	}
 	err = c.redactErr(err)
 	if IsTimeout(err) && !errors.Is(err, context.DeadlineExceeded) {
 		err = deadlineError{err: err}
 	}
 	return err
+}
+
+func urlOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // redactedError menyembunyikan API key di teks error tetapi tetap bisa

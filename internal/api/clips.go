@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"rangkai/internal/disk"
@@ -172,7 +174,12 @@ func (s *server) saveUpload(r *http.Request, projectID int64, seg store.Segment,
 
 	fail := func(err error) (store.Clip, error) {
 		s.removeFiles(path)
-		if derr := s.Store.DeleteClip(ctx, clipID); derr != nil && !errors.Is(derr, store.ErrNotFound) {
+		// ctx request sudah batal bila klien memutus upload di tengah jalan;
+		// pembersihan tetap harus jalan supaya klip tidak tertahan di status
+		// uploading (dan memblokir render) sampai server restart.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if derr := s.Store.DeleteClip(cctx, clipID); derr != nil && !errors.Is(derr, store.ErrNotFound) {
 			s.Log.Error("gagal menghapus klip yang gagal diupload", "klip", clipID, "err", derr)
 		}
 		return store.Clip{}, err
@@ -262,12 +269,57 @@ func (s *server) handleDeleteClip(w http.ResponseWriter, r *http.Request) {
 		files = append(files, s.Layout.Output(o.ProjectID, o.ID))
 	}
 	s.removeFiles(files...)
+	// Cache pratinjau proyek dihapus seluruhnya: sederhana dan aman, karena
+	// pratinjau dirakit ulang dalam hitungan detik saat diputar lagi.
+	if err := s.Layout.RemovePreviews(c.ProjectID); err != nil {
+		s.Log.Warn("gagal menghapus cache pratinjau", "project", c.ProjectID, "err", err)
+	}
 	// Klip yang tadinya ditandai duplikat dari klip ini kini bisa jadi aslinya.
 	s.recheckDuplicates(ctx, c.ProjectID)
 	// Pasangan yang memakai klip ini mungkin masih antre untuk dinilai AI;
 	// Wake memaksa worker memindai ulang supaya job basi dibuang.
 	s.Worker.Wake()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleClipCard mengirim kartu visual klip (JPEG 2x2 berisi empat frame).
+// Path file hanya berasal dari Layout.ClipCard dengan id dari database,
+// tidak pernah dari nama file kiriman pengguna.
+func (s *server) handleClipCard(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.pathID(w, r)
+	if !ok {
+		return
+	}
+	c, err := s.Store.GetClip(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, err, "Klip tidak ditemukan.")
+		return
+	}
+	const notReady = "Kartu visual klip ini belum tersedia."
+	if !c.HasCard {
+		s.writeError(w, http.StatusNotFound, notReady)
+		return
+	}
+	f, err := os.Open(s.Layout.ClipCard(c.ProjectID, c.ID))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.writeError(w, http.StatusNotFound, notReady)
+			return
+		}
+		s.Log.Error("gagal membuka kartu visual", "klip", id, "err", err)
+		s.writeError(w, http.StatusInternalServerError, "Gagal membuka kartu visual.")
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Gagal membaca kartu visual.")
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, "", info.ModTime(), f)
 }
 
 // handleNotDuplicate menandai klip "bukan duplikat": pengguna sudah

@@ -133,6 +133,27 @@ func (f Fingerprint) DurationSec() float64 {
 	return float64(len(f.Frames)) / fpFPS
 }
 
+func (f Fingerprint) QuietMargins(start, end float64) (float64, float64) {
+	first := max(0, int(math.Floor(start/fpAudioStep)))
+	last := min(len(f.Audio), int(math.Ceil(end/fpAudioStep)))
+	if first >= last {
+		return 0, 0
+	}
+	head, tail := quietEdges(f.Audio[first:last])
+	if head+tail >= float64(last-first)*fpAudioStep || end-float64(last)*fpAudioStep > fpAudioStep {
+		return 0, 0
+	}
+	return max(0, head+float64(first)*fpAudioStep-start), max(0, tail+end-float64(last)*fpAudioStep)
+}
+
+func (f Fingerprint) Difference(at float64, other Fingerprint, next float64) (float64, bool) {
+	i, j := int(math.Floor(at*fpFPS)), int(math.Floor(next*fpFPS))
+	if i < 0 || j < 0 || i >= len(f.centered) || j >= len(other.centered) {
+		return 0, false
+	}
+	return frameDist(&f.centered[i], &other.centered[j]), true
+}
+
 // Ambang pencocokan. Dikalibrasi dengan TestFingerprintWithFFmpeg: ekspor
 // ulang rekaman yang sama berjarak jauh di bawah ambang, klip berbeda jauh
 // di atasnya.

@@ -165,7 +165,22 @@ func StyleFor(width, height int) Style {
 // ASS menulis segmen sebagai file Advanced SubStation Alpha. Segmen harus
 // sudah dipotong (lihat Chunk).
 func ASS(segs []Segment, st Style) string {
+	return TimelineASS(segs, nil, 0, st)
+}
+
+type Title struct {
+	StartFrame, EndFrame  int
+	Text, Position, Style string
+}
+
+func TimelineASS(segs []Segment, titles []Title, fps int, st Style) string {
 	var b strings.Builder
+	for _, title := range titles {
+		if title.Position == "bottom" {
+			st.MarginV = max(st.MarginV, int(math.Round(float64(st.Height)*0.28)))
+			break
+		}
+	}
 	fmt.Fprintf(&b, "[Script Info]\nScriptType: v4.00+\nPlayResX: %d\nPlayResY: %d\n", st.Width, st.Height)
 	b.WriteString("WrapStyle: 0\nScaledBorderAndShadow: yes\nYCbCr Matrix: TV.709\n\n")
 	b.WriteString("[V4+ Styles]\n")
@@ -174,6 +189,16 @@ func ASS(segs []Segment, st Style) string {
 		"Alignment, MarginL, MarginR, MarginV, Encoding\n")
 	fmt.Fprintf(&b, "Style: Default,%s,%d,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,%d,0,2,%d,%d,%d,1\n\n",
 		assStyleName(st.Font), st.FontSize, st.Outline, st.MarginH, st.MarginH, st.MarginV)
+	if len(titles) > 0 {
+		short := float64(min(st.Width, st.Height))
+		writeStyle := func(name, foreground, background string, size float64, border, padding int) {
+			fmt.Fprintf(&b, "Style: %s,%s,%d,&H00%s,&H000000FF,&H00%s,&H00%s,-1,0,0,0,100,100,0,0,%d,%d,0,5,%d,%d,0,1\n",
+				name, assStyleName(st.Font), int(math.Round(short*size)), foreground, background, background, border, padding, st.MarginH, st.MarginH)
+		}
+		writeStyle("headline", "FFFFFF", "000000", .08, 1, st.Outline)
+		writeStyle("badge", "63DAFF", "181818", .066, 3, max(2, int(short*.012)))
+		writeStyle("cta", "FFFFFF", "C54B20", .066, 3, max(2, int(short*.012)))
+	}
 	b.WriteString("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
 	for _, s := range segs {
 		text := assText(s.Text)
@@ -181,6 +206,27 @@ func ASS(segs []Segment, st Style) string {
 			continue
 		}
 		fmt.Fprintf(&b, "Dialogue: 0,%s,%s,Default,,0,0,0,,%s\n", assTime(s.Start), assTime(s.End), text)
+	}
+	for _, t := range titles {
+		if fps <= 0 || t.EndFrame <= t.StartFrame {
+			continue
+		}
+		style := "headline"
+		if t.Style == "badge" || t.Style == "cta" {
+			style = t.Style
+		}
+		align, y := 5, st.Height/2
+		margin := int(math.Round(float64(st.Height) * .08))
+		switch t.Position {
+		case "top":
+			align, y = 8, margin
+		case "bottom":
+			align, y = 2, st.Height-margin
+		}
+		start := float64(t.StartFrame*100/fps) / 100
+		end := float64(t.EndFrame*100/fps) / 100
+		fmt.Fprintf(&b, "Dialogue: 1,%s,%s,%s,,0,0,0,,{\\an%d\\pos(%d,%d)}%s\n",
+			assTime(start), assTime(max(end, start+.01)), style, align, st.Width/2, y, assText(t.Text))
 	}
 	return b.String()
 }

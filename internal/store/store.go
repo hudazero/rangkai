@@ -186,6 +186,162 @@ CREATE INDEX pair_scores_key ON pair_scores(input_key) WHERE issues IS NOT NULL;
 ALTER TABLE outputs ADD COLUMN pick TEXT NOT NULL DEFAULT 'none'
 	CHECK (pick IN ('none', 'keep', 'drop'));
 `,
+	`
+-- Urutan lanjutan per klip asal (RankSlot): AI mengurutkan semua klip di
+-- segmen berikutnya sebagai lanjutan klip ini. input_key adalah sha256 versi
+-- urutan, teks klip asal, serta id dan teks setiap kandidat; kunci yang
+-- berbeda berarti slot harus diurutkan ulang. result berisi JSON urutan yang
+-- sudah divalidasi dan NULL hanya bila gagal; CHECK menjamin tepat satu dari
+-- result dan error terisi.
+CREATE TABLE slot_ranks (
+	from_clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+	input_key    TEXT    NOT NULL,
+	result       TEXT,
+	error        TEXT    NOT NULL DEFAULT '',
+	ranked_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+	CHECK ((result IS NULL) = (error <> ''))
+);
+
+-- Pemeriksaan visual klip hasil normalisasi. visual_version 0 berarti belum
+-- diperiksa (klip lama sebelum fitur ini); worker mengisinya lewat backfill.
+-- black_start: 1 detik pertama gelap. frozen_end: gambar diam di akhir klip.
+-- has_card: file kartu 2x2 ada di disk. Semua hanya informasi, tidak
+-- memengaruhi penilaian AI.
+ALTER TABLE clips ADD COLUMN visual_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE clips ADD COLUMN black_start    INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE clips ADD COLUMN frozen_end     INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE clips ADD COLUMN has_card       INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE clips ADD COLUMN visual_error   TEXT    NOT NULL DEFAULT '';
+-- Backfill mencari klip siap dengan versi visual lama. Query wajib memuat
+-- "status = 'ready'" supaya index parsial ini terpakai.
+CREATE INDEX clips_visual_backfill ON clips(visual_version) WHERE status = 'ready';
+`,
+	`
+-- Waktu pengguna menekan "Susun kombinasi". NULL berarti belum disusun: AI
+-- belum menilai apa pun untuk proyek ini kecuali proyek sudah punya output
+-- (perilaku lama untuk proyek yang pernah dirender). Format sama dengan
+-- created_at.
+ALTER TABLE projects ADD COLUMN arranged_at TEXT;
+
+-- Urutan render dalam satu proyek. Output yang diantrikan oleh satu
+-- permintaan render diberi nomor berurutan mengikuti urutan saran, mulai
+-- dari nomor terbesar yang sudah ada + 1, sehingga worker merender satu per
+-- satu sesuai urutan itu. Klaim memakai ORDER BY queue_pos, id.
+ALTER TABLE outputs ADD COLUMN queue_pos INTEGER NOT NULL DEFAULT 0;
+`,
+	`
+-- Asisten AI per proyek. Satu percakapan aktif per proyek (archived_at
+-- NULL); "Mulai percakapan baru" mengisi archived_at lalu membuat yang baru.
+CREATE TABLE agent_conversations (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+	archived_at TEXT
+);
+CREATE UNIQUE INDEX agent_conversations_active
+	ON agent_conversations (project_id) WHERE archived_at IS NULL;
+
+-- Satu giliran = satu pesan pengguna beserta semua langkah agen. Index unik
+-- parsial menjamin hanya satu giliran aktif (berjalan/menunggu) per proyek.
+CREATE TABLE agent_runs (
+	id              INTEGER PRIMARY KEY AUTOINCREMENT,
+	conversation_id INTEGER NOT NULL REFERENCES agent_conversations(id) ON DELETE CASCADE,
+	project_id      INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	status          TEXT NOT NULL DEFAULT 'berjalan'
+		CHECK (status IN ('berjalan', 'menunggu', 'selesai', 'gagal', 'dibatalkan')),
+	error           TEXT NOT NULL DEFAULT '',
+	steps           INTEGER NOT NULL DEFAULT 0,
+	rounds          INTEGER NOT NULL DEFAULT 0,
+	images          INTEGER NOT NULL DEFAULT 0,
+	active_ms       INTEGER NOT NULL DEFAULT 0,
+	started_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+	finished_at     TEXT
+);
+CREATE UNIQUE INDEX agent_runs_active
+	ON agent_runs (project_id) WHERE status IN ('berjalan', 'menunggu');
+CREATE INDEX agent_runs_conversation ON agent_runs (conversation_id, id);
+
+CREATE TABLE agent_messages (
+	id              INTEGER PRIMARY KEY AUTOINCREMENT,
+	conversation_id INTEGER NOT NULL REFERENCES agent_conversations(id) ON DELETE CASCADE,
+	run_id          INTEGER REFERENCES agent_runs(id) ON DELETE CASCADE,
+	role            TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool')),
+	content         TEXT NOT NULL DEFAULT '',
+	tool_calls      TEXT NOT NULL DEFAULT '[]',
+	tool_call_id    TEXT NOT NULL DEFAULT '',
+	tool_name       TEXT NOT NULL DEFAULT '',
+	label           TEXT NOT NULL DEFAULT '',
+	summary         TEXT NOT NULL DEFAULT '',
+	ok              INTEGER NOT NULL DEFAULT 1,
+	duration_ms     INTEGER NOT NULL DEFAULT 0,
+	final           INTEGER NOT NULL DEFAULT 0,
+	created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX agent_messages_conversation ON agent_messages (conversation_id, id);
+CREATE INDEX agent_messages_run ON agent_messages (run_id, id);
+
+-- Usulan aksi agen. args adalah JSON kanonik hasil Prepare (id sudah
+-- diresolusi, nilai absolut, dan basis). idem_key mencegah aksi ganda.
+CREATE TABLE agent_effects (
+	id           INTEGER PRIMARY KEY AUTOINCREMENT,
+	run_id       INTEGER NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+	project_id   INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	tool_call_id TEXT NOT NULL,
+	tool         TEXT NOT NULL,
+	args         TEXT NOT NULL,
+	title        TEXT NOT NULL,
+	detail       TEXT NOT NULL DEFAULT '',
+	warnings     TEXT NOT NULL DEFAULT '[]',
+	status       TEXT NOT NULL DEFAULT 'diusulkan'
+		CHECK (status IN ('diusulkan', 'disetujui', 'dijalankan', 'selesai', 'gagal',
+		                  'ditolak', 'dibatalkan', 'tidak_pasti')),
+	result       TEXT NOT NULL DEFAULT '',
+	idem_key     TEXT NOT NULL UNIQUE,
+	created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+	decided_at   TEXT,
+	finished_at  TEXT
+);
+CREATE INDEX agent_effects_run ON agent_effects (run_id, id);
+CREATE INDEX agent_effects_denied ON agent_effects (project_id, tool, status);
+
+-- Log event panel asisten dengan nomor urut per proyek (SSE id). run_id
+-- sengaja tanpa FK: event boleh lebih awet daripada gilirannya.
+CREATE TABLE agent_events (
+	project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	seq        INTEGER NOT NULL,
+	run_id     INTEGER,
+	type       TEXT NOT NULL,
+	payload    TEXT NOT NULL,
+	created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+	PRIMARY KEY (project_id, seq)
+) WITHOUT ROWID;
+
+-- Potongan manual non-destruktif: edit_start/edit_end adalah detik di file
+-- asli (NULL = otomatis), edit_gain_db penguatan tambahan di atas
+-- normalisasi kenyaringan. src_duration adalah durasi file asli; 0 untuk
+-- klip yang belum dinormalisasi ulang sejak migrasi ini.
+ALTER TABLE clips ADD COLUMN edit_start REAL;
+ALTER TABLE clips ADD COLUMN edit_end REAL;
+ALTER TABLE clips ADD COLUMN edit_gain_db REAL NOT NULL DEFAULT 0;
+ALTER TABLE clips ADD COLUMN src_duration REAL NOT NULL DEFAULT 0;
+`,
+	`
+ALTER TABLE clips ADD COLUMN media_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE clips ADD COLUMN vision_version TEXT NOT NULL DEFAULT '';
+ALTER TABLE clips ADD COLUMN vision_json TEXT NOT NULL DEFAULT '';
+ALTER TABLE clips ADD COLUMN vision_sheet BLOB;
+`,
+	`
+CREATE TABLE drafts (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	revision INTEGER NOT NULL DEFAULT 1,
+	segments TEXT NOT NULL
+);
+CREATE INDEX drafts_project ON drafts(project_id, id);
+ALTER TABLE outputs ADD COLUMN draft_json TEXT NOT NULL DEFAULT '';
+`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {

@@ -8,6 +8,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -181,6 +184,47 @@ func TestDoRetriesTemporaryStatusAndNetwork(t *testing.T) {
 			t.Errorf("dipanggil %d kali, ingin %d", calls.Load(), maxTries)
 		}
 	})
+}
+
+func TestErrorsHideBaseURL(t *testing.T) {
+	const secretPath, secretPass = "RAHASIA-JALUR-7f3k", "sandi-9x2"
+	audio := filepath.Join(t.TempDir(), "a.flac")
+	if err := os.WriteFile(audio, []byte("fLaC"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	call := func(addr string) error {
+		c := New(config.AI{BaseURL: "http://u:" + secretPass + "@" + addr + "/" + secretPath + "/v1?k=" + secretPass,
+			STTModel: "whisper-test", LLMModel: "llm-test"}, nil)
+		c.backoff = func(int) time.Duration { return time.Millisecond }
+		_, err := c.Transcribe(context.Background(), audio, TranscribeOptions{})
+		if err == nil {
+			t.Fatal("ingin error")
+		}
+		for _, s := range []string{secretPath, secretPass} {
+			if strings.Contains(err.Error(), s) {
+				t.Errorf("error memuat rahasia base URL: %v", err)
+			}
+		}
+		return err
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "Cannot POST "+r.URL.Path, http.StatusNotFound)
+	}))
+	addr := srv.Listener.Addr().String()
+	var apiErr *APIError
+	if err := call(addr); !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+		t.Errorf("err = %v, ingin APIError 404", err)
+	}
+	srv.Close()
+	err := call(addr)
+	var ue *url.Error
+	if !errors.As(err, &ue) || ue.URL != "http://"+addr {
+		t.Errorf("err = %v, ingin *url.Error dengan alamat tanpa path", err)
+	}
+	if !IsTemporary(err) || IsTimeout(err) {
+		t.Errorf("sifat error berubah: IsTemporary %v IsTimeout %v", IsTemporary(err), IsTimeout(err))
+	}
 }
 
 // fakeNetErr adalah net.Error tiruan yang tidak cocok dengan

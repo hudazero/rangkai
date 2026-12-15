@@ -4,13 +4,16 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Config adalah konfigurasi runtime aplikasi.
@@ -32,6 +35,11 @@ type Config struct {
 	MinFreeBytes uint64
 	// AI adalah koneksi ke penyedia AI. Kosong berarti fitur AI mati.
 	AI AI
+	// AllowedHosts adalah nama host tambahan (header Host) yang boleh
+	// mengakses server, dari RANGKAI_ALLOWED_HOSTS ditambah host dari Addr
+	// bila berupa nama. localhost dan alamat IP selalu diizinkan; lihat
+	// api.Deps.AllowedHosts.
+	AllowedHosts []string
 }
 
 // AI adalah koneksi ke API kompatibel OpenAI, misalnya 9router lokal.
@@ -58,11 +66,30 @@ func (a AI) LogValue() slog.Value {
 		key = "ada"
 	}
 	return slog.GroupValue(
-		slog.String("base_url", a.BaseURL),
+		slog.String("base_url", logURL(a.BaseURL)),
 		slog.String("llm", a.LLMModel),
 		slog.String("stt", a.STTModel),
 		slog.String("api_key", key),
 	)
+}
+
+func logURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := parseHTTPURL(raw)
+	if err != nil {
+		return "tidak sah"
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func parseHTTPURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, errors.New("bukan URL http(s) lengkap")
+	}
+	return u, nil
 }
 
 // Load membaca konfigurasi dan memastikan folder data ada. File .env di
@@ -98,6 +125,7 @@ func Load() (Config, error) {
 		MinFreeBytes:   uint64(minFreeMB) << 20,
 		AI:             ai,
 	}
+	cfg.AllowedHosts = allowedHosts(os.Getenv("RANGKAI_ALLOWED_HOSTS"), cfg.Addr)
 
 	dir, err := filepath.Abs(cfg.DataDir)
 	if err != nil {
@@ -109,6 +137,30 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("membuat folder data: %w", err)
 	}
 	return cfg, nil
+}
+
+// allowedHosts mengurai RANGKAI_ALLOWED_HOSTS (dipisah koma atau spasi,
+// port boleh ikut ditulis dan diabaikan) menjadi daftar host huruf kecil,
+// lalu menambahkan host dari alamat listen bila berupa nama host (misalnya
+// RANGKAI_ADDR=rangkai.lan:8080). "*" dan awalan "." diteruskan apa adanya.
+func allowedHosts(env, addr string) []string {
+	var out []string
+	add := func(h string) {
+		h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+		if h != "" && h != "." {
+			out = append(out, h)
+		}
+	}
+	for _, f := range strings.FieldsFunc(env, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
+		if h, _, err := net.SplitHostPort(f); err == nil {
+			f = h
+		}
+		add(strings.Trim(f, "[]"))
+	}
+	if h, _, err := net.SplitHostPort(addr); err == nil && h != "" && net.ParseIP(h) == nil {
+		add(h)
+	}
+	return out
 }
 
 // loadAI membaca konfigurasi AI. Tanpa RANGKAI_AI_BASE_URL fitur AI mati
@@ -123,9 +175,8 @@ func loadAI() (AI, error) {
 	if ai.BaseURL == "" {
 		return AI{}, nil
 	}
-	u, err := url.Parse(ai.BaseURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return AI{}, fmt.Errorf("RANGKAI_AI_BASE_URL harus URL http(s) lengkap, misalnya http://127.0.0.1:20128/v1, dapat %q", ai.BaseURL)
+	if _, err := parseHTTPURL(ai.BaseURL); err != nil {
+		return AI{}, fmt.Errorf("RANGKAI_AI_BASE_URL %w; contoh yang benar: http://127.0.0.1:20128/v1", err)
 	}
 	if ai.LLMModel == "" && ai.STTModel == "" {
 		return AI{}, fmt.Errorf("RANGKAI_AI_BASE_URL di-set tetapi RANGKAI_LLM_MODEL dan RANGKAI_STT_MODEL kosong; isi minimal salah satu")

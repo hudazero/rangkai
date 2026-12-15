@@ -64,6 +64,7 @@ func (f *fakeDedup) calls() []int64 {
 
 type testEnv struct {
 	h      http.Handler
+	srv    *server // server di balik h; tes boleh mengganti srv.previews.build
 	st     *store.Store
 	layout storage.Layout
 	waker  *fakeWaker
@@ -91,11 +92,14 @@ func newEnv(t *testing.T, maxUpload int64, opts ...func(*Deps)) *testEnv {
 		Log:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 		MaxUploadBytes: maxUpload,
 		Static:         fstest.MapFS{"index.html": {Data: []byte("<!DOCTYPE html><p>ui</p>")}},
+		// httptest.NewRequest memakai Host example.com.
+		AllowedHosts: []string{"example.com"},
 	}
 	for _, o := range opts {
 		o(&deps)
 	}
-	return &testEnv{h: NewHandler(deps), st: st, layout: layout, waker: waker, dedup: dedup}
+	srv := newServer(deps)
+	return &testEnv{h: srv.handler(), srv: srv, st: st, layout: layout, waker: waker, dedup: dedup}
 }
 
 func (e *testEnv) do(t *testing.T, method, path string, body io.Reader, contentType string) *httptest.ResponseRecorder {
@@ -193,6 +197,49 @@ func TestHealth(t *testing.T) {
 	}
 	if _, ok := body["min_free_mb"].(float64); !ok {
 		t.Fatalf("min_free_mb tidak ada: %v", body)
+	}
+	if body["assistant_enabled"] != false {
+		t.Fatalf("assistant_enabled = %v, ingin false (LLM tidak diatur)", body["assistant_enabled"])
+	}
+}
+
+// render_rev naik setiap kali output dirender ulang, supaya UI tahu file
+// video lama di cache browser sudah basi.
+func TestOutputRenderRev(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, 1<<20)
+	p, _ := e.setupOutputs(t, "Rev")
+	revOf := func(id int64) float64 {
+		t.Helper()
+		rec := e.json(t, http.MethodGet, "/api/projects/"+itoa(p.ID), "")
+		wantStatus(t, rec, http.StatusOK)
+		var v struct {
+			Outputs []map[string]any `json:"outputs"`
+		}
+		decode(t, rec, &v)
+		for _, o := range v.Outputs {
+			if o["id"] == float64(id) {
+				rev, ok := o["render_rev"].(float64)
+				if !ok {
+					t.Fatalf("render_rev tidak ada: %v", o)
+				}
+				return rev
+			}
+		}
+		t.Fatalf("output %d tidak ada", id)
+		return 0
+	}
+	o, ok, err := e.st.ClaimQueuedOutput(ctx)
+	if err != nil || !ok {
+		t.Fatalf("mengambil antrian: %v %v", ok, err)
+	}
+	if err := e.st.FailOutput(ctx, o.ID, o.Rev, "ffmpeg gagal"); err != nil {
+		t.Fatal(err)
+	}
+	failedRev := revOf(o.ID)
+	wantStatus(t, e.json(t, http.MethodPost, "/api/projects/"+itoa(p.ID)+"/render", ""), http.StatusAccepted)
+	if after := revOf(o.ID); after <= failedRev {
+		t.Fatalf("render_rev sesudah render ulang = %v, ingin > %v", after, failedRev)
 	}
 }
 
@@ -614,5 +661,256 @@ func TestTranscriptEndpoints(t *testing.T) {
 	}
 	if _, err := os.Stat(keep); err != nil {
 		t.Errorf("file klip lain ikut terhapus: %v", err)
+	}
+}
+
+func TestRenderSubset(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, 1<<20)
+	p := e.createProject(t)
+	wantStatus(t, e.upload(t, p.ID, "hook", [2]string{"h1.mp4", "a1"}, [2]string{"h2.mp4", "a22"}), http.StatusCreated)
+	wantStatus(t, e.upload(t, p.ID, "body", [2]string{"b1.mp4", "b1"}), http.StatusCreated)
+	e.markReady(t)
+	keys := comboKeys(e.view(t, p.ID).AICombos)
+	if len(keys) != 2 {
+		t.Fatalf("ingin 2 kombinasi, dapat %v", keys)
+	}
+	countOutputs := func() int {
+		t.Helper()
+		outs, err := e.st.ListOutputs(ctx, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(outs)
+	}
+
+	// Validasi combo_keys: tidak ada output yang dibuat.
+	path := "/api/projects/" + itoa(p.ID) + "/render"
+	wantError(t, e.renderBody(t, p.ID, `{"combo_keys":[]}`, http.StatusBadRequest).Result(), "Pilih minimal satu kombinasi.")
+	many := make([]string, maxComboKeys+1)
+	for i := range many {
+		many[i] = keys[0]
+	}
+	b, _ := json.Marshal(map[string]any{"combo_keys": many})
+	wantError(t, e.renderBody(t, p.ID, string(b), http.StatusBadRequest).Result(),
+		"Terlalu banyak kombinasi dipilih (maksimal 5000).")
+	rec := e.renderBody(t, p.ID, `{"combo_keys":["`+keys[0]+`","999-998-0"]}`, http.StatusConflict)
+	if strings.Contains(rec.Body.String(), "999-998-0") {
+		t.Fatalf("pesan tidak boleh memuat key kiriman: %s", rec.Body)
+	}
+	wantError(t, rec.Result(),
+		"Sebagian kombinasi yang dipilih sudah tidak berlaku karena klip berubah. Muat ulang daftar lalu pilih lagi.")
+	if n := countOutputs(); n != 0 {
+		t.Fatalf("permintaan yang ditolak membuat %d output", n)
+	}
+	wantStatus(t, e.json(t, http.MethodPost, path, `{"combo_keys":["`+keys[0]+`"],"lain":1}`), http.StatusBadRequest)
+
+	// Subset pertama: hanya kombinasi terpilih (duplikat diabaikan).
+	res := e.renderKeys(t, p.ID, keys[0], keys[0])
+	if res != (renderFull{Total: 1, Combos: 2, Queued: 1}) {
+		t.Fatalf("render subset: %+v", res)
+	}
+	outs, err := e.st.ListOutputs(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outs) != 1 || outs[0].ComboKey != keys[0] {
+		t.Fatalf("output setelah render subset: %+v", outs)
+	}
+	first := e.finishNextOutput(t)
+	e.setPicks(t, p.ID, `{"output_ids":[`+itoa(first.ID)+`],"pick":"keep"}`, http.StatusOK)
+	before, err := e.st.GetOutput(ctx, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Subset kedua tidak menyentuh output pertama.
+	if res := e.renderKeys(t, p.ID, keys[1]); res.Total != 1 || res.Queued != 1 || res.Removed != 0 {
+		t.Fatalf("render subset kedua: %+v", res)
+	}
+	after, err := e.st.GetOutput(ctx, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != store.OutputDone || after.UpdatedAt != before.UpdatedAt || after.Pick != store.PickKeep || after.Rev != before.Rev {
+		t.Fatalf("output pertama berubah: sebelum %+v, sesudah %+v", before, after)
+	}
+
+	// combo_keys absen atau null berarti semua kombinasi.
+	for _, body := range []string{"", `{}`, `{"combo_keys":null}`} {
+		var all renderFull
+		decode(t, e.renderBody(t, p.ID, body, http.StatusAccepted), &all)
+		if all.Total != 2 || all.Combos != 2 || all.Queued != 0 {
+			t.Fatalf("render %q: %+v, ingin total 2 tanpa antrian baru", body, all)
+		}
+	}
+	if n := countOutputs(); n != 2 {
+		t.Fatalf("ingin 2 output, dapat %d", n)
+	}
+}
+
+func TestRenderKeepsStaleKept(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, 1<<20, withScoring)
+	p, outs := e.setupOutputs(t, "Serum Glow")
+	done := []store.Output{e.finishNextOutput(t), e.finishNextOutput(t)}
+	kept, gone := done[0], done[1]
+	e.setPicks(t, p.ID, `{"output_ids":[`+itoa(kept.ID)+`],"pick":"keep"}`, http.StatusOK)
+	if len(outs) != 2 {
+		t.Fatalf("setup: %+v", outs)
+	}
+
+	// Tambah CTA: kombinasi lama (H+B) tidak berlaku lagi.
+	wantStatus(t, e.upload(t, p.ID, "cta", [2]string{"c1.mp4", "Serum Glow cta"}), http.StatusCreated)
+	e.markReady(t)
+	v := e.view(t, p.ID)
+	for _, o := range v.Outputs {
+		if !o.Stale || o.AI != nil {
+			t.Fatalf("sebelum render, output %s harus usang tanpa ai: %+v", o.Label, o)
+		}
+	}
+
+	var res renderFull
+	decode(t, e.renderBody(t, p.ID, "", http.StatusAccepted), &res)
+	if res.Total != 2 || res.Combos != 2 || res.Queued != 2 || res.Removed != 1 || res.KeptStale != 1 {
+		t.Fatalf("render: %+v, ingin total 2, queued 2, removed 1, kept_stale 1", res)
+	}
+	if _, err := os.Stat(e.layout.Output(p.ID, kept.ID)); err != nil {
+		t.Fatalf("file output yang disimpan ikut terhapus: %v", err)
+	}
+	if _, err := os.Stat(e.layout.Output(p.ID, gone.ID)); !os.IsNotExist(err) {
+		t.Fatalf("file output usang harus terhapus: %v", err)
+	}
+	if _, err := e.st.GetOutput(ctx, gone.ID); err == nil {
+		t.Fatal("output usang yang tidak disimpan harus terhapus")
+	}
+
+	v = e.view(t, p.ID)
+	if len(v.Outputs) != 3 {
+		t.Fatalf("ingin 3 output (1 usang + 2 baru), dapat %+v", v.Outputs)
+	}
+	for _, o := range v.Outputs {
+		isKept := o.ID == kept.ID
+		if o.Stale != isKept || (o.AI == nil) != isKept {
+			t.Fatalf("output %s: stale %v, ai %+v", o.Label, o.Stale, o.AI)
+		}
+		if isKept && (o.Pick != store.PickKeep || o.Status != store.OutputDone) {
+			t.Fatalf("output yang disimpan berubah: %+v", o)
+		}
+	}
+
+	// Render lagi: output usang yang disimpan tetap dipertahankan.
+	decode(t, e.renderBody(t, p.ID, "", http.StatusAccepted), &res)
+	if res.Removed != 0 || res.KeptStale != 1 || res.Queued != 0 {
+		t.Fatalf("render ulang: %+v", res)
+	}
+}
+
+func TestClipCard(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, 1<<20)
+	p := e.createProject(t)
+	wantStatus(t, e.upload(t, p.ID, "hook", [2]string{"h1.mp4", "aaa"}), http.StatusCreated)
+	e.markReady(t)
+	clips, err := e.st.ListClips(ctx, p.ID)
+	if err != nil || len(clips) != 1 {
+		t.Fatalf("klip: %v %v", clips, err)
+	}
+	c := clips[0]
+	path := "/api/clips/" + itoa(c.ID) + "/card"
+
+	wantStatus(t, e.json(t, http.MethodGet, "/api/clips/abc/card", ""), http.StatusBadRequest)
+	rec := e.json(t, http.MethodGet, "/api/clips/99999/card", "")
+	wantStatus(t, rec, http.StatusNotFound)
+	wantError(t, rec.Result(), "Klip tidak ditemukan.")
+	rec = e.json(t, http.MethodGet, path, "")
+	wantStatus(t, rec, http.StatusNotFound)
+	wantError(t, rec.Result(), "Kartu visual klip ini belum tersedia.")
+
+	// File ada tetapi has_card belum diset: tetap 404.
+	card := e.layout.ClipCard(p.ID, c.ID)
+	data := []byte("\xff\xd8\xff kartu palsu")
+	if err := os.WriteFile(card, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, e.json(t, http.MethodGet, path, ""), http.StatusNotFound)
+
+	if saved, err := e.st.SaveVisual(ctx, c.ID, store.ClipVisual{Version: 1, HasCard: true}); err != nil || !saved {
+		t.Fatalf("SaveVisual: saved=%v err=%v", saved, err)
+	}
+	rec = e.json(t, http.MethodGet, path, "")
+	wantStatus(t, rec, http.StatusOK)
+	h := rec.Result().Header
+	if h.Get("Content-Type") != "image/jpeg" || h.Get("Cache-Control") != "no-cache" ||
+		h.Get("X-Content-Type-Options") != "nosniff" || !bytes.Equal(rec.Body.Bytes(), data) {
+		t.Fatalf("kartu: header %v, isi %q", h, rec.Body.Bytes())
+	}
+	if lm := h.Get("Last-Modified"); lm != "" {
+		rec = e.doWithHeaders(t, http.MethodGet, path, "", map[string]string{"If-Modified-Since": lm})
+		wantStatus(t, rec, http.StatusNotModified)
+	}
+
+	// has_card tetapi file hilang: 404 yang sama.
+	if err := os.Remove(card); err != nil {
+		t.Fatal(err)
+	}
+	rec = e.json(t, http.MethodGet, path, "")
+	wantStatus(t, rec, http.StatusNotFound)
+	wantError(t, rec.Result(), "Kartu visual klip ini belum tersedia.")
+
+	// Menghapus klip ikut menghapus kartunya.
+	if err := os.WriteFile(card, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, e.json(t, http.MethodDelete, "/api/clips/"+itoa(c.ID), ""), http.StatusNoContent)
+	if _, err := os.Stat(card); !os.IsNotExist(err) {
+		t.Fatalf("kartu klip harus ikut terhapus: %v", err)
+	}
+}
+
+// cancelReader meniru klien yang memutus upload: setelah data habis, ctx
+// request dibatalkan (seperti dilakukan net/http) lalu Read mengembalikan error.
+type cancelReader struct {
+	r      io.Reader
+	cancel context.CancelFunc
+}
+
+func (c *cancelReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if err == io.EOF {
+		c.cancel()
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+// Upload yang terputus di tengah jalan tidak meninggalkan klip berstatus
+// uploading walau ctx request sudah batal.
+func TestUploadClientDisconnect(t *testing.T) {
+	e := newEnv(t, 1<<20)
+	p := e.createProject(t)
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile("files", "putus.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw.Write([]byte(strings.Repeat("x", 5000)))
+	// Tanpa mw.Close(): body berhenti di tengah file.
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/projects/"+itoa(p.ID)+"/clips?segment=hook",
+		&cancelReader{r: &buf, cancel: cancel})
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	e.h.ServeHTTP(httptest.NewRecorder(), req)
+
+	clips, err := e.st.ListClips(context.Background(), p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(clips) != 0 {
+		t.Fatalf("klip upload terputus harus dihapus: %+v", clips)
 	}
 }

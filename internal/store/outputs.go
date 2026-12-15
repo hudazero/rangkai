@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // Status output.
@@ -44,7 +45,10 @@ type Output struct {
 	Rev int64 `json:"-"`
 	// Pick adalah pilihan pengguna: none, keep, atau drop. Mengubahnya tidak
 	// menyentuh UpdatedAt supaya video yang sedang diputar tidak dimuat ulang.
-	Pick      string `json:"pick"`
+	Pick string `json:"pick"`
+	// QueuePos adalah urutan render dalam proyek; worker mengambil output
+	// antrian dengan QueuePos terkecil (lalu ID terkecil) lebih dulu.
+	QueuePos  int64  `json:"-"`
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
 }
@@ -60,6 +64,21 @@ func (o Output) ClipIDs() []int64 {
 	return ids
 }
 
+func (o Output) IsDraft() bool { return strings.HasPrefix(o.ComboKey, "draft:") }
+
+func (o Output) StaleCombo(live map[string]bool) bool {
+	return !o.IsDraft() && !live[o.ComboKey]
+}
+
+func HasComboOutput(outputs []Output) bool {
+	for _, o := range outputs {
+		if !o.IsDraft() {
+			return true
+		}
+	}
+	return false
+}
+
 // NewOutput adalah data untuk membuat atau mengantrikan ulang output.
 type NewOutput struct {
 	ProjectID  int64
@@ -69,16 +88,20 @@ type NewOutput struct {
 	ComboKey   string
 	Label      string
 	Subtitles  bool
+	// QueuePos dipakai hanya bila output baru dibuat atau diantrikan ulang;
+	// output yang tidak diantrikan ulang tetap memakai nilai lamanya. Isi
+	// dengan NextQueuePos + indeks kombinasi dalam urutan render.
+	QueuePos int64
 }
 
 const outputCols = `id, project_id, hook_clip_id, body_clip_id, cta_clip_id, combo_key, label, status, error,
-	duration_sec, size_bytes, subtitles, render_rev, pick, created_at, updated_at`
+	duration_sec, size_bytes, subtitles, render_rev, pick, queue_pos, created_at, updated_at`
 
 func scanOutput(row interface{ Scan(...any) error }) (Output, error) {
 	var o Output
 	var hook, body, cta sql.NullInt64
 	err := row.Scan(&o.ID, &o.ProjectID, &hook, &body, &cta, &o.ComboKey, &o.Label, &o.Status, &o.Error,
-		&o.DurationSec, &o.SizeBytes, &o.Subtitles, &o.Rev, &o.Pick, &o.CreatedAt, &o.UpdatedAt)
+		&o.DurationSec, &o.SizeBytes, &o.Subtitles, &o.Rev, &o.Pick, &o.QueuePos, &o.CreatedAt, &o.UpdatedAt)
 	o.HookClipID = nullToPtr(hook)
 	o.BodyClipID = nullToPtr(body)
 	o.CTAClipID = nullToPtr(cta)
@@ -115,24 +138,95 @@ func (s *Store) queryOutputs(ctx context.Context, where string, args ...any) ([]
 // output yang sebelumnya gagal atau yang opsi subtitlenya berubah. Output
 // yang sedang dirender tetap "rendering"; render_rev yang naik membuat
 // hasilnya diantrikan lagi. queued bernilai true bila output akan dirender.
+// n.QueuePos hanya ditulis bila output dibuat atau diantrikan ulang.
+//
+// Klausa WHERE pada ON CONFLICT adalah padanan SQL dari WouldRequeue; bila
+// salah satunya diubah, ubah keduanya (tes paritas di outputs_test.go).
 func (s *Store) UpsertOutput(ctx context.Context, n NewOutput) (queued bool, err error) {
-	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO outputs (project_id, hook_clip_id, body_clip_id, cta_clip_id, combo_key, label, subtitles)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+	return upsertOutput(ctx, s.db, n)
+}
+
+func upsertOutput(ctx context.Context, q querier, n NewOutput) (bool, error) {
+	res, err := q.ExecContext(ctx, `
+		INSERT INTO outputs (project_id, hook_clip_id, body_clip_id, cta_clip_id, combo_key, label, subtitles, queue_pos)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (project_id, combo_key) DO UPDATE SET
 			subtitles = excluded.subtitles,
+			queue_pos = excluded.queue_pos,
 			render_rev = outputs.render_rev + 1,
 			status = CASE WHEN outputs.status = 'rendering' THEN 'rendering' ELSE 'queued' END,
 			error = '',
 			attempts = CASE WHEN outputs.status = 'rendering' THEN outputs.attempts ELSE 0 END,
 			updated_at = `+nowSQL+`
 		WHERE outputs.status = 'failed' OR outputs.subtitles <> excluded.subtitles`,
-		n.ProjectID, n.HookClipID, n.BodyClipID, n.CTAClipID, n.ComboKey, n.Label, n.Subtitles)
+		n.ProjectID, n.HookClipID, n.BodyClipID, n.CTAClipID, n.ComboKey, n.Label, n.Subtitles, n.QueuePos)
 	if err != nil {
 		return false, fmt.Errorf("menyimpan output: %w", err)
 	}
 	affected, _ := res.RowsAffected()
 	return affected > 0, nil
+}
+
+// WouldRequeue adalah predikat tunggal "output yang sudah ada akan
+// diantrikan ulang oleh UpsertOutput": statusnya gagal, atau pilihan
+// subtitle berbeda. Dry-run render memakai fungsi ini; UpsertOutput memakai
+// klausa SQL yang setara (dijaga tes paritas).
+func WouldRequeue(o Output, subtitles bool) bool {
+	return o.Status == OutputFailed || o.Subtitles != subtitles
+}
+
+// CountOutputsByStatus menghitung output berstatus status di semua proyek.
+func (s *Store) CountOutputsByStatus(ctx context.Context, status string) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM outputs WHERE status = ?`, status).Scan(&n); err != nil {
+		return 0, fmt.Errorf("menghitung output: %w", err)
+	}
+	return n, nil
+}
+
+// NextQueuePos mengembalikan nomor urut render berikutnya: MAX(queue_pos)+1
+// dari semua output di semua proyek, atau 0 bila belum ada output.
+// Permintaan render mengisi NewOutput.QueuePos dengan nilai ini + indeks
+// kombinasi, sehingga antrian baru dirender setelah antrian lama. Nomornya
+// global karena ClaimQueuedOutput mengurutkan lintas proyek; nomor per proyek
+// membuat proyek yang jarang dirender selalu menyalip antrian proyek lain.
+func (s *Store) NextQueuePos(ctx context.Context) (int64, error) {
+	return nextQueuePos(ctx, s.db)
+}
+
+// nextQueuePos adalah query NextQueuePos lewat q, supaya transaksi lain
+// (SetClipEdit) memakai nomor global yang sama.
+func nextQueuePos(ctx context.Context, q querier) (int64, error) {
+	var next int64
+	err := q.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(queue_pos) + 1, 0) FROM outputs`).Scan(&next)
+	if err != nil {
+		return 0, fmt.Errorf("membaca urutan antrian: %w", err)
+	}
+	return next, nil
+}
+
+// QueueStatus meringkas antrian render dari daftar output satu proyek:
+// jumlah output berstatus queued dan label output yang akan diambil lebih
+// dulu (QueuePos lalu ID terkecil, sama dengan ClaimQueuedOutput), atau ""
+// bila antrian kosong. Output yang kliknya belum siap tetap dihitung.
+func QueueStatus(outputs []Output) (count int, next string) {
+	var first *Output
+	for i := range outputs {
+		o := &outputs[i]
+		if o.Status != OutputQueued {
+			continue
+		}
+		count++
+		if first == nil || o.QueuePos < first.QueuePos || (o.QueuePos == first.QueuePos && o.ID < first.ID) {
+			first = o
+		}
+	}
+	if first != nil {
+		next = first.Label
+	}
+	return count, next
 }
 
 // GetOutput mengembalikan satu output, atau ErrNotFound.
@@ -189,7 +283,7 @@ func (s *Store) DeleteOutput(ctx context.Context, id int64) error {
 }
 
 // ClaimQueuedOutput mengambil satu output dari antrian dan menandainya
-// "rendering". Output yang salah satu kliknya belum siap (misalnya sedang
+// "rendering", berurutan menurut queue_pos lalu id. Output yang salah satu kliknya belum siap (misalnya sedang
 // diproses ulang), atau yang bersubtitle sementara transkrip kliknya masih
 // dikerjakan, dilewati dulu.
 func (s *Store) ClaimQueuedOutput(ctx context.Context) (o Output, ok bool, err error) {
@@ -202,7 +296,7 @@ func (s *Store) ClaimQueuedOutput(ctx context.Context) (o Output, ok bool, err e
 				WHERE c.id IN (o.hook_clip_id, o.body_clip_id, o.cta_clip_id)
 					AND (c.status <> 'ready'
 						OR (o.subtitles AND c.transcript_status IN ('queued', 'processing'))))
-			ORDER BY o.id LIMIT 1)
+			ORDER BY o.queue_pos, o.id LIMIT 1)
 		RETURNING `+outputCols)
 	o, err = scanOutput(row)
 	if err != nil {
@@ -217,11 +311,12 @@ func (s *Store) ClaimQueuedOutput(ctx context.Context) (o Output, ok bool, err e
 // FinishOutput menandai output selesai. rev adalah Output.Rev saat output
 // diambil dari antrian; bila sudah berubah (opsi subtitle atau transkrip
 // diubah selama render), output diantrikan lagi. found bernilai false bila
-// output sudah dihapus selama dirender.
+// output sudah dihapus selama dirender. attempts dikembalikan ke 0 (seperti
+// FinishClip) karena render berhasil sampai selesai.
 func (s *Store) FinishOutput(ctx context.Context, id, rev int64, durationSec float64, size int64) (found bool, err error) {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE outputs SET status = CASE WHEN render_rev = ? THEN 'done' ELSE 'queued' END,
-			error = '', duration_sec = ?, size_bytes = ?, updated_at = `+nowSQL+`
+			error = '', attempts = 0, duration_sec = ?, size_bytes = ?, updated_at = `+nowSQL+`
 		WHERE id = ?`, rev, durationSec, size, id)
 	if err != nil {
 		return false, fmt.Errorf("menyimpan hasil output: %w", err)

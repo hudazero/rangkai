@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"rangkai/internal/agent"
 	"rangkai/internal/ai"
 	"rangkai/internal/api"
 	"rangkai/internal/config"
@@ -73,6 +74,26 @@ func run(log *slog.Logger) error {
 		log.Info("upload yang terputus dibuang", "jumlah", len(broken))
 	}
 
+	// Folder proyek yang sudah dihapus tetapi tertinggal di disk (file masih
+	// dibuka saat dihapus, atau pratinjau yang menulis ulang ke foldernya)
+	// dibersihkan sebelum worker dan server berjalan.
+	if n, err := layout.RemoveOrphanProjects(func(id int64) (bool, error) {
+		return st.ProjectDeleted(ctx, id)
+	}); err != nil {
+		log.Warn("gagal membersihkan folder proyek yang sudah dihapus", "terhapus", n, "err", err)
+	} else if n > 0 {
+		log.Info("folder proyek yang sudah dihapus dibuang", "jumlah", n)
+	}
+
+	// Sisa file sementara yang terpotong (.tmp, daftar concat) dari
+	// normalisasi, render, dan pratinjau dibuang sebelum worker berjalan dan
+	// server menerima permintaan pratinjau.
+	if n, err := layout.RemoveTemps(); err != nil {
+		log.Warn("gagal membersihkan file sementara", "terhapus", n, "err", err)
+	} else if n > 0 {
+		log.Info("file sementara dibuang", "jumlah", n)
+	}
+
 	// Klip yang dinormalisasi oleh versi pipeline lama diproses ulang, begitu
 	// juga output yang memakainya.
 	clips, outputs, err := st.RequeueStaleClips(ctx, media.NormVersion)
@@ -90,6 +111,12 @@ func run(log *slog.Logger) error {
 	if err := st.RecoverTranscripts(ctx, aiClient.STTEnabled()); err != nil {
 		return err
 	}
+	// Giliran asisten AI yang terpotong ditutup; usulan yang sedang
+	// dijalankan ditandai tidak pasti. Usulan yang masih menunggu jawaban
+	// dibiarkan supaya tetap bisa dijawab.
+	if err := agent.Recover(ctx, st, log); err != nil {
+		return err
+	}
 	var stt worker.Transcriber // tetap nil bila STT tidak aktif, bukan *ai.Client nil
 	if aiClient.STTEnabled() {
 		stt = aiClient
@@ -102,13 +129,12 @@ func run(log *slog.Logger) error {
 		}
 	}
 
-	// Penilaian AI membaca transkrip, jadi butuh LLM dan STT sekaligus.
 	var scorer worker.PairScorer // tetap nil bila tidak aktif, bukan *ai.Client nil
-	scoreVersion := ""
-	switch {
-	case aiClient.LLMEnabled() && aiClient.STTEnabled():
+	scoreVersion, rankVersion := "", ""
+	if aiClient.LLMEnabled() {
 		scorer = aiClient
 		scoreVersion = aiClient.ScoreVersion()
+		rankVersion = aiClient.RankVersion()
 		// Pasangan yang gagal dinilai saat server sebelumnya dicoba lagi.
 		n, err := st.ClearFailedPairScores(ctx, 0)
 		if err != nil {
@@ -117,8 +143,17 @@ func run(log *slog.Logger) error {
 		if n > 0 {
 			log.Info("penilaian AI yang gagal akan dicoba lagi", "pasangan", n)
 		}
-	case aiClient.LLMEnabled():
-		log.Info("penilaian AI nonaktif: butuh RANGKAI_STT_MODEL juga")
+		// Begitu juga urutan lanjutan yang gagal.
+		n, err = st.ClearFailedSlotRanks(ctx, 0)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			log.Info("urutan lanjutan AI yang gagal akan dicoba lagi", "slot", n)
+		}
+		if !aiClient.STTEnabled() {
+			log.Info("penilaian visual aktif tanpa transkrip otomatis")
+		}
 	}
 
 	checker := dedup.New(st, log)
@@ -135,6 +170,39 @@ func run(log *slog.Logger) error {
 		w.Run(ctx)
 	}()
 
+	// Render dari tombol dan dari asisten memakai layanan yang sama (satu
+	// mutex per proyek).
+	rs := &api.RenderService{
+		Store:        st,
+		Layout:       layout,
+		Worker:       w,
+		STTEnabled:   aiClient.STTEnabled(),
+		ScoreVersion: scoreVersion,
+		RankVersion:  rankVersion,
+		Log:          log,
+	}
+	// Asisten AI butuh model chat. runner tetap nil sungguhan bila mati,
+	// dan AI tidak pernah diisi *ai.Client nil.
+	var runner *agent.Runner
+	if aiClient.LLMEnabled() {
+		runner = agent.New(agent.Deps{
+			Store:        st,
+			AI:           aiClient,
+			Edges:        tools,
+			Frames:       tools,
+			Layout:       layout,
+			Queue:        w,
+			Renderer:     rs,
+			ScoreVersion: scoreVersion,
+			RankVersion:  rankVersion,
+			STTEnabled:   aiClient.STTEnabled(),
+			Log:          log.With("komponen", "asisten"),
+		})
+		log.Info("asisten AI aktif")
+	} else {
+		log.Info("asisten AI nonaktif: butuh RANGKAI_AI_BASE_URL dan RANGKAI_LLM_MODEL")
+	}
+
 	srv := &http.Server{
 		Addr: cfg.Addr,
 		Handler: api.NewHandler(api.Deps{
@@ -149,9 +217,20 @@ func run(log *slog.Logger) error {
 			STTEnabled:     aiClient.STTEnabled(),
 			LLMEnabled:     aiClient.LLMEnabled(),
 			ScoreVersion:   scoreVersion,
+			RankVersion:    rankVersion,
+			DraftRanker:    aiClient,
 			Static:         web.Static(),
+			AllowedHosts:   cfg.AllowedHosts,
+			Agent:          runner,
+			Render:         rs,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	if runner != nil {
+		// srv.Shutdown menghentikan semua giliran dan menutup stream SSE
+		// (koneksi yang masih terbuka tidak ditunggu sampai batas waktu).
+		srv.RegisterOnShutdown(runner.Shutdown)
 	}
 
 	errCh := make(chan error, 1)
@@ -174,6 +253,15 @@ func run(log *slog.Logger) error {
 	defer cancel()
 	if serr := srv.Shutdown(shutdownCtx); serr != nil && err == nil {
 		err = serr
+	}
+	if runner != nil {
+		// Giliran asisten menulis status akhirnya ke database; tunggu sebelum
+		// worker selesai dan database ditutup.
+		waitCtx, cancelWait := context.WithTimeout(context.Background(), 10*time.Second)
+		if werr := runner.Wait(waitCtx); werr != nil {
+			log.Warn("giliran asisten belum selesai saat server berhenti", "err", werr)
+		}
+		cancelWait()
 	}
 	// Worker berhenti karena ctx sudah dibatalkan; pekerjaan yang sedang
 	// berjalan dikembalikan ke antrian sebelum database ditutup.

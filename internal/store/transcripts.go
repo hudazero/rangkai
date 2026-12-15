@@ -30,6 +30,10 @@ var ErrTranscriptBusy = errors.New("transkrip belum bisa diubah sekarang")
 // jumlah segmen transkrip.
 var ErrSegmentCount = errors.New("jumlah baris tidak sama dengan jumlah segmen transkrip")
 
+// ErrTranscriptChanged dikembalikan RetryTranscriptIf bila transkrip klip
+// sudah berubah dari keadaan yang diharapkan pemanggil.
+var ErrTranscriptChanged = errors.New("transkrip sudah berubah")
+
 func decodeSegments(raw string) []subtitle.Segment {
 	segs := []subtitle.Segment{}
 	if raw != "" {
@@ -175,6 +179,45 @@ func (s *Store) RetryTranscript(ctx context.Context, id int64) (Clip, error) {
 		return Clip{}, err
 	}
 	return Clip{}, ErrTranscriptBusy
+}
+
+// RetryTranscriptIf sama dengan RetryTranscript, tetapi hanya bila same(c)
+// benar untuk keadaan klip saat ini; selain itu ErrTranscriptChanged.
+// Pemeriksaan dan pengantrian ulang ada dalam satu transaksi, jadi editan
+// transkrip yang masuk di antaranya tidak terbuang diam-diam.
+func (s *Store) RetryTranscriptIf(ctx context.Context, id int64, same func(Clip) bool) (Clip, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Clip{}, fmt.Errorf("mengantrikan ulang transkrip: %w", err)
+	}
+	defer tx.Rollback()
+
+	c, err := scanClip(tx.QueryRowContext(ctx, `SELECT `+clipCols+` FROM clips WHERE id = ?`, id))
+	if err != nil {
+		return Clip{}, notFoundIfNoRows(err)
+	}
+	switch c.TranscriptStatus {
+	case TranscriptNone, TranscriptDone, TranscriptFailed:
+	default:
+		return Clip{}, ErrTranscriptBusy
+	}
+	if c.Status != ClipReady || !c.HasAudio {
+		return Clip{}, ErrTranscriptBusy
+	}
+	if !same(c) {
+		return Clip{}, ErrTranscriptChanged
+	}
+	c, err = scanClip(tx.QueryRowContext(ctx, `
+		UPDATE clips SET transcript_status = 'queued', transcript_error = ''
+		WHERE id = ?
+		RETURNING `+clipCols, id))
+	if err != nil {
+		return Clip{}, fmt.Errorf("mengantrikan ulang transkrip: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Clip{}, fmt.Errorf("mengantrikan ulang transkrip: %w", err)
+	}
+	return c, nil
 }
 
 // EditTranscript mengganti teks setiap segmen transkrip; waktunya tetap.

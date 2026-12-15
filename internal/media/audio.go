@@ -54,15 +54,51 @@ func (pl Plan) TrimEnd(total float64) float64 {
 // mengukur energi suara dan jauh lebih ringan daripada 48 kHz.
 const analysisRate = 8000
 
+// Window adalah bagian file asli yang dipakai, dalam detik.
+type Window struct{ Start, End float64 }
+
+// PlanOptions mengatur PlanWith.
+type PlanOptions struct {
+	TrimSilence bool    // dipakai hanya bila Window nil
+	Window      *Window // potongan manual; nil = otomatis
+	ExtraGainDB float64 // ditambahkan ke GainDB hasil normalisasi; hanya bila ada audio
+}
+
+// Batas edit manual klip.
+const (
+	MinEditLength  = 1.0 // detik; potongan lebih pendek ditolak
+	MinExtraGainDB = -12.0
+	MaxExtraGainDB = 6.0
+)
+
 // Plan menganalisis audio klip: jeda senyap di awal dan akhir (bila
 // trimSilence) dan kenyaringannya. Klip tanpa audio mendapat Plan kosong.
+// Sama dengan PlanWith(ctx, in, p, PlanOptions{TrimSilence: trimSilence}).
 func (t Tools) Plan(ctx context.Context, in string, p Probe, trimSilence bool) (Plan, error) {
-	plan := Plan{Duration: p.Duration}
-	if !p.HasAudio() {
-		return plan, nil
-	}
+	return t.PlanWith(ctx, in, p, PlanOptions{TrimSilence: trimSilence})
+}
 
-	if trimSilence {
+// PlanWith menyusun Plan dengan opsi lengkap. Jendela manual (o.Window)
+// menggantikan pangkas jeda otomatis dan berlaku juga untuk klip tanpa
+// suara. Kenyaringan diukur di dalam bagian yang dipakai; LoudnessLUFS tetap
+// kenyaringan sebelum penguatan. ExtraGainDB (dibatasi -12..+6 dB)
+// ditambahkan ke penguatan normalisasi dan boleh melewati maxGainUpDB;
+// limiter di Normalize tetap mencegah clipping.
+func (t Tools) PlanWith(ctx context.Context, in string, p Probe, o PlanOptions) (Plan, error) {
+	plan := Plan{Duration: p.Duration}
+	switch {
+	case o.Window != nil:
+		s := min(max(o.Window.Start, 0), p.Duration)
+		e := o.Window.End
+		if e <= 0 || e > p.Duration {
+			e = p.Duration
+		}
+		if e-s < MinEditLength-0.05 {
+			// Pesan sengaja tanpa path: masuk ke clips.error dan terlihat di UI.
+			return Plan{}, fmt.Errorf("potongan manual terlalu pendek: %.2f–%.2f dtk dari file asli %.2f dtk; kembalikan potongan klip ini", s, e, p.Duration)
+		}
+		plan.Start, plan.Duration = round3(s), round3(e-s)
+	case o.TrimSilence && p.HasAudio():
 		pcm, err := t.pcmMono(ctx, in, fmt.Sprintf("0:%d", p.AudioIndex), 0, 0)
 		if err != nil {
 			return Plan{}, fmt.Errorf("menganalisis audio: %w", err)
@@ -71,12 +107,19 @@ func (t Tools) Plan(ctx context.Context, in string, p Probe, trimSilence bool) (
 		plan.Start = lead
 		plan.Duration = p.Duration - lead - trail
 	}
+	if !p.HasAudio() {
+		return plan, nil // jendela manual tetap berlaku untuk klip tanpa suara
+	}
 
 	lufs, err := t.measureLoudness(ctx, in, p.AudioIndex, plan.Start, plan.Duration)
 	if err != nil {
 		return Plan{}, fmt.Errorf("mengukur kenyaringan audio: %w", err)
 	}
 	plan.GainDB, plan.LoudnessLUFS = gainFor(lufs)
+	if o.ExtraGainDB != 0 {
+		extra := min(MaxExtraGainDB, max(MinExtraGainDB, o.ExtraGainDB))
+		plan.GainDB = math.Round((plan.GainDB+extra)*100) / 100
+	}
 	return plan, nil
 }
 
@@ -138,6 +181,8 @@ const (
 	silencePadSec   = 0.15 // sisa jeda yang dipertahankan supaya tidak terpotong mepet
 	silenceMaxShare = 0.25 // total pangkasan maksimal dari durasi klip
 	silenceMinKeep  = 1.0  // sisa klip minimal (detik)
+
+	silenceMinFrames = 10
 )
 
 // DetectEdgeSilence mencari jeda senyap di awal dan akhir audio, dan
@@ -155,14 +200,10 @@ func DetectEdgeSilence(pcm []int16, rate int, duration float64) (lead, trail flo
 	if frameLen < 1 || duration <= 0 {
 		return 0, 0
 	}
-	n := len(pcm) / frameLen
-	if n < 10 {
+	levels := frameLevels(pcm, frameLen)
+	n := len(levels)
+	if n < silenceMinFrames {
 		return 0, 0
-	}
-
-	levels := make([]float64, n)
-	for i := range n {
-		levels[i] = rmsDB(pcm[i*frameLen : (i+1)*frameLen])
 	}
 	p75 := percentile(levels, 0.75)
 	if p75 < silenceQuietP75 {
@@ -208,6 +249,55 @@ func DetectEdgeSilence(pcm []int16, rate int, duration float64) (lead, trail flo
 		return 0, 0
 	}
 	return round3(lead), round3(trail)
+}
+
+func (t Tools) QuietSpans(ctx context.Context, in string, spans []Window) ([]bool, error) {
+	pcm, err := t.pcmMono(ctx, in, "0:a:0", 0, 0)
+	if err != nil {
+		return nil, fmt.Errorf("mengukur suara klip: %w", err)
+	}
+	return quietSpans(pcm, analysisRate, spans)
+}
+
+func quietSpans(pcm []int16, rate int, spans []Window) ([]bool, error) {
+	frameLen := int(float64(rate) * silenceFrameSec)
+	if frameLen < 1 {
+		return nil, fmt.Errorf("sample rate %d tidak didukung", rate)
+	}
+	levels := frameLevels(pcm, frameLen)
+	if len(levels) < silenceMinFrames {
+		return nil, errors.New("audio terlalu pendek untuk diukur")
+	}
+	limit := max(silenceQuietP75, percentile(levels, 0.75)-silenceBelowP75)
+	frameSec := float64(frameLen) / float64(rate)
+	out := make([]bool, len(spans))
+	for k, sp := range spans {
+		first := max(0, int(math.Ceil(sp.Start/frameSec-0.5)))
+		end := int(math.Ceil(sp.End/frameSec - 0.5))
+		if end <= first {
+			return nil, fmt.Errorf("bagian %.3f–%.3f dtk terlalu pendek untuk diukur", sp.Start, sp.End)
+		}
+		loud := 0
+		for i := first; i < min(end, len(levels)); i++ {
+			if levels[i] > limit {
+				loud++
+			}
+		}
+		allowed := silenceRun - 1
+		if end-first < silenceRun {
+			allowed = 0
+		}
+		out[k] = loud <= allowed
+	}
+	return out, nil
+}
+
+func frameLevels(pcm []int16, frameLen int) []float64 {
+	levels := make([]float64, len(pcm)/frameLen)
+	for i := range levels {
+		levels[i] = rmsDB(pcm[i*frameLen : (i+1)*frameLen])
+	}
+	return levels
 }
 
 // rmsDB mengembalikan level RMS sampel dalam dBFS (minimal -100).

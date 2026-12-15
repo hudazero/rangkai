@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 )
 
@@ -15,6 +16,9 @@ type Project struct {
 	// TrimSilence memangkas jeda senyap di awal dan akhir setiap klip.
 	TrimSilence bool   `json:"trim_silence"`
 	CreatedAt   string `json:"created_at"`
+	// ArrangedAt adalah waktu pengguna menekan "Susun kombinasi" (format sama
+	// dengan CreatedAt), atau nil bila belum disusun. Lihat SetArranged.
+	ArrangedAt *string `json:"arranged_at"`
 }
 
 // NewProject adalah data untuk membuat proyek baru.
@@ -26,11 +30,16 @@ type NewProject struct {
 	TrimSilence bool
 }
 
-const projectCols = `id, name, width, height, fps, trim_silence, created_at`
+const projectCols = `id, name, width, height, fps, trim_silence, created_at, arranged_at`
 
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var p Project
-	err := row.Scan(&p.ID, &p.Name, &p.Width, &p.Height, &p.FPS, &p.TrimSilence, &p.CreatedAt)
+	var arranged sql.NullString
+	err := row.Scan(&p.ID, &p.Name, &p.Width, &p.Height, &p.FPS, &p.TrimSilence, &p.CreatedAt, &arranged)
+	if arranged.Valid {
+		v := arranged.String
+		p.ArrangedAt = &v
+	}
 	return p, err
 }
 
@@ -48,7 +57,22 @@ func (s *Store) CreateProject(ctx context.Context, n NewProject) (Project, error
 
 // ListProjects mengembalikan semua proyek, terbaru dulu.
 func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+projectCols+` FROM projects ORDER BY id DESC`)
+	return s.queryProjects(ctx, `ORDER BY id DESC`)
+}
+
+// ListAIProjects mengembalikan proyek yang memenuhi syarat penilaian AI,
+// terbaru dulu: proyek yang sudah disusun (SetArranged) atau yang sudah
+// punya minimal satu output. Syarat kedua menjaga perilaku lama untuk
+// proyek yang pernah dirender sebelum ada tombol "Susun kombinasi".
+func (s *Store) ListAIProjects(ctx context.Context) ([]Project, error) {
+	return s.queryProjects(ctx, `
+		WHERE arranged_at IS NOT NULL
+			OR EXISTS (SELECT 1 FROM outputs o WHERE o.project_id = projects.id AND o.draft_json = '')
+		ORDER BY id DESC`)
+}
+
+func (s *Store) queryProjects(ctx context.Context, where string, args ...any) ([]Project, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+projectCols+` FROM projects `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("membaca proyek: %w", err)
 	}
@@ -72,6 +96,38 @@ func (s *Store) GetProject(ctx context.Context, id int64) (Project, error) {
 		return Project{}, notFoundIfNoRows(err)
 	}
 	return p, nil
+}
+
+// ProjectDeleted melaporkan apakah id pernah dipakai proyek yang sekarang
+// sudah dihapus: id tidak lebih besar dari id proyek terbesar yang pernah
+// dibuat (AUTOINCREMENT tidak memakai ulang id) dan barisnya tidak ada.
+// Folder proyek dengan id yang belum pernah dibuat database ini (misalnya
+// database baru di folder data lama) tidak dianggap terhapus, supaya file
+// pengguna tidak ikut dibersihkan.
+func (s *Store) ProjectDeleted(ctx context.Context, id int64) (bool, error) {
+	var deleted bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT ? <= COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'projects'), 0)
+			AND NOT EXISTS (SELECT 1 FROM projects WHERE id = ?)`, id, id).Scan(&deleted)
+	if err != nil {
+		return false, fmt.Errorf("memeriksa proyek: %w", err)
+	}
+	return deleted, nil
+}
+
+// SetArranged menandai proyek sudah disusun dengan mengisi arranged_at bila
+// masih kosong. Idempoten: pemanggilan berikutnya tidak mengubah waktunya.
+// Mengembalikan ErrNotFound bila proyek tidak ada.
+func (s *Store) SetArranged(ctx context.Context, projectID int64) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE projects SET arranged_at = COALESCE(arranged_at, `+nowSQL+`) WHERE id = ?`, projectID)
+	if err != nil {
+		return fmt.Errorf("menandai proyek sudah disusun: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // DeleteProject menghapus proyek beserta klip dan output-nya (cascade).

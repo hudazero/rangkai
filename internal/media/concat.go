@@ -12,6 +12,11 @@ import (
 // Concat menggabungkan klip yang sudah dinormalisasi menjadi satu video tanpa
 // encode ulang (-c copy), jadi cepat walau tanpa GPU. Semua input harus hasil
 // Normalize dengan opsi yang sama.
+//
+// Concat demuxer hanya mencatat input yang hilang atau rusak lalu keluar
+// dengan kode 0, sehingga hasilnya terpotong diam-diam. Karena itu stderr
+// diperiksa (lihat concatFailure). -xerror tidak dipakai karena membuat
+// peringatan DTS audio yang wajar di sambungan klip menjadi fatal.
 func (t Tools) Concat(ctx context.Context, inputs []string, out string) error {
 	if len(inputs) == 0 {
 		return errors.New("tidak ada klip untuk digabung")
@@ -31,7 +36,7 @@ func (t Tools) Concat(ctx context.Context, inputs []string, out string) error {
 		return fmt.Errorf("menulis daftar concat: %w", err)
 	}
 
-	_, err = run(ctx, t.FFmpeg,
+	stderr, err := runStderr(ctx, t.FFmpeg,
 		"-hide_banner", "-nostdin", "-v", "error", "-y",
 		"-f", "concat", "-safe", "0", "-i", list.Name(),
 		"-map", "0", "-c", "copy",
@@ -39,7 +44,29 @@ func (t Tools) Concat(ctx context.Context, inputs []string, out string) error {
 		"-movflags", "+faststart",
 		"-f", "mp4", out,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if msg := concatFailure(stderr); msg != "" {
+		return fmt.Errorf("ffmpeg gagal membaca klip: %s", msg)
+	}
+	return nil
+}
+
+// concatFailure mencari pesan concat demuxer yang menandakan ada input
+// yang tidak terbaca walau ffmpeg keluar dengan kode 0. Mengembalikan baris
+// pesannya (dipotong) atau string kosong.
+func concatFailure(stderr []byte) string {
+	for _, line := range strings.Split(string(stderr), "\n") {
+		if strings.Contains(line, "Impossible to open") || strings.Contains(line, "Error during demuxing") {
+			line = strings.TrimSpace(line)
+			if len(line) > maxErrText {
+				line = line[:maxErrText] + "…"
+			}
+			return line
+		}
+	}
+	return ""
 }
 
 // concatList membuat isi file daftar untuk concat demuxer ffmpeg.

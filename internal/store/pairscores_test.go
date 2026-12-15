@@ -35,8 +35,8 @@ func TestMigration4(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 4 || version != len(migrations) {
-		t.Fatalf("user_version = %d, ingin 4 (jumlah migrasi %d)", version, len(migrations))
+	if version < 5 || version != len(migrations) {
+		t.Fatalf("user_version = %d, ingin jumlah migrasi %d", version, len(migrations))
 	}
 	// Cascade pair_scores hanya jalan bila foreign key aktif.
 	var fk int

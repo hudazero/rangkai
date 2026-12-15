@@ -3,6 +3,7 @@ package ai
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,19 @@ var ErrLLMDisabled = errors.New("penilaian AI tidak aktif: RANGKAI_LLM_MODEL kos
 type chatMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
+	Image   string `json:"-"`
+}
+
+func JPEGURL(data []byte) string {
+	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(data)
+}
+
+func (m chatMessage) MarshalJSON() ([]byte, error) {
+	if m.Image == "" {
+		type plain chatMessage
+		return json.Marshal(plain(m))
+	}
+	return json.Marshal(wireMessages([]AgentMessage{{Role: m.Role, Content: m.Content, Images: []string{m.Image}}})[0])
 }
 
 // responseFormat meminta server menjawab dalam bentuk tertentu (json_object).
@@ -66,7 +80,22 @@ func (c *Client) chatJSON(ctx context.Context, msgs []chatMessage) (string, erro
 		c.plainChat.Store(true)
 		content, err = c.chatOnce(ctx, msgs, true)
 	}
+	if err != nil && len(msgs) > 1 && msgs[1].Image != "" && rejectsImage(err) {
+		return "", ErrNoVision
+	}
 	return content, err
+}
+
+func rejectsImage(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || IsConfigError(err) {
+		return false
+	}
+	switch apiErr.Status {
+	case http.StatusBadRequest, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+		return true
+	}
+	return false
 }
 
 // chatOnce mengirim satu permintaan chat. Percobaan ulang untuk error

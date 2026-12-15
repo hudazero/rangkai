@@ -534,3 +534,25 @@ func TestSetDuplicatesAndIgnore(t *testing.T) {
 		t.Fatal("dup_of harus kosong setelah klip asli dihapus")
 	}
 }
+
+func TestProjectDeleted(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+	check := func(id int64, want bool) {
+		t.Helper()
+		got, err := st.ProjectDeleted(ctx, id)
+		if err != nil || got != want {
+			t.Errorf("ProjectDeleted(%d) = %v, %v; ingin %v", id, got, err, want)
+		}
+	}
+	// Database baru: id apa pun belum pernah dipakai, jadi bukan "terhapus".
+	check(1, false)
+	p1 := mustProject(t, st)
+	p2 := mustProject(t, st)
+	if err := st.DeleteProject(ctx, p1.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(p1.ID, true)
+	check(p2.ID, false)
+	check(p2.ID+1, false)
+}

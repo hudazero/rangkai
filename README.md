@@ -31,15 +31,28 @@ Alur pemakaian:
 1. Buat proyek dan pilih ukuran output (misalnya 1080×1920, 30 fps).
 2. Upload klip ke kolom Hook, Body, dan CTA. Setiap klip langsung dinormalisasi
    sekali di latar belakang.
-3. Setelah semua klip "Siap", klik **Render**. Semua kombinasi dibuat dengan
-   menyambung klip tanpa encode ulang, jadi cepat.
+3. Setelah semua klip "Siap", klik **Susun kombinasi** di panel
+   **Kombinasi**. Sebelum itu panel hanya menampilkan jumlah kombinasi yang
+   bisa dibuat, dan AI belum menilai apa pun. Setelah disusun, bila penilaian
+   AI aktif, AI menilai sambungan dan mengurutkan lanjutan satu per satu
+   (kemajuannya tampil di panel), dan daftar kombinasi teratas diurutkan dari
+   yang paling nyambung.
+4. Klik **Putar** pada kombinasi untuk menonton pratinjaunya tanpa render:
+   klip disambung apa adanya (tanpa encode, sama dengan hasil akhir kecuali
+   subtitle), bisa digeser, dan titik sambungannya ditandai beserta nilai AI.
+   **Putar sambungan** memutar 2 detik sebelum sampai 2 detik sesudah
+   sambungan. Transkrip tampil sebagai subtitle pratinjau bila ada.
+5. Centang kombinasi yang diinginkan lalu klik **Render yang dicentang**
+   (atau **Render semua**). Video dirender satu per satu sesuai urutan yang
+   dicentang, dan panel menampilkan berapa yang masih antre serta yang akan
+   dirender berikutnya.
 
    Bila ada klip yang ditandai **Mirip H1** (rekaman yang sama diupload dua
    kali), hapus salah satunya atau klik **Bukan duplikat** dulu.
-4. Tonton hasilnya di browser. Bila penilaian AI aktif, setiap video diberi
+6. Tonton hasilnya di browser. Bila penilaian AI aktif, setiap video diberi
    label **Cocok**, **Cek dulu**, atau **Tidak cocok** beserta alasannya, dan
    yang paling cocok tampil paling atas.
-5. Klik **Simpan** atau **Buang** per video (atau **Simpan semua yang cocok**),
+7. Klik **Simpan** atau **Buang** per video (atau **Simpan semua yang cocok**),
    lalu unduh satu per satu, **Unduh pilihan (ZIP)** untuk video yang disimpan,
    atau **Unduh semua (ZIP)**.
 
@@ -61,6 +74,7 @@ Environment variable asli (shell atau Dokploy) selalu menang atas isi `.env`.
 | Variabel | Default | Keterangan |
 |---|---|---|
 | `RANGKAI_ADDR` | `127.0.0.1:8080` | Alamat HTTP server |
+| `RANGKAI_ALLOWED_HOSTS` | kosong | Nama domain tambahan yang boleh dipakai membuka server, dipisah koma, misalnya `rangkai.contoh.com`. `.contoh.com` juga mencocokkan subdomainnya, `*` mematikan pemeriksaan. `localhost` dan alamat IP selalu boleh. Wajib diisi saat deploy di belakang domain (Dokploy) |
 | `RANGKAI_DATA_DIR` | `data` | Folder upload, klip hasil proses, output, database |
 | `RANGKAI_FFMPEG` | `ffmpeg` | Nama atau path ke ffmpeg |
 | `RANGKAI_FFPROBE` | `ffprobe` | Nama atau path ke ffprobe |
@@ -69,7 +83,7 @@ Environment variable asli (shell atau Dokploy) selalu menang atas isi `.env`.
 | `RANGKAI_MIN_FREE_MB` | `1024` | Sisa disk minimal. Di bawah ini upload ditolak (507) dan antrian dijeda sampai ada ruang lagi. `0` mematikan pengecekan |
 | `RANGKAI_AI_BASE_URL` | kosong | URL API kompatibel OpenAI, berakhiran `/v1`, misalnya 9router lokal `http://127.0.0.1:20128/v1`. Kosong = semua fitur AI mati |
 | `RANGKAI_AI_API_KEY` | kosong | API key untuk URL di atas. Hanya dipakai server, tidak pernah dikirim ke browser atau ditulis ke log |
-| `RANGKAI_LLM_MODEL` | kosong | Model chat untuk menilai kecocokan sambungan antar klip (butuh `RANGKAI_STT_MODEL` juga), misalnya `cx/gpt-6-luna` |
+| `RANGKAI_LLM_MODEL` | kosong | Model chat untuk menilai kecocokan sambungan antar klip (butuh `RANGKAI_STT_MODEL` juga) dan untuk [Asisten AI](#asisten-ai), misalnya `cx/gpt-6-luna` |
 | `RANGKAI_STT_MODEL` | kosong | Model transkrip suara (Whisper), misalnya `groq/whisper-large-v3` |
 
 Bila `RANGKAI_AI_BASE_URL` diisi, minimal salah satu model wajib diisi. 9router
@@ -83,9 +97,17 @@ ditolak dengan `403` oleh proteksi lintas origin bawaan Go
 pada situs yang sama, misalnya aplikasi lain di `http://localhost:3000` atau
 di subdomain lain pada domain Dokploy yang sama. Jadi halaman web lain yang
 terbuka di browser tidak bisa diam-diam memicu render, memicu panggilan AI,
-mengubah pilihan, atau menghapus proyek. UI Rangkai sendiri (origin yang
-sama) tidak terpengaruh, dan curl atau skrip yang tidak mengirim header
+mengirim pesan ke Asisten AI, menyetujui usulannya, mengubah pilihan, atau
+menghapus proyek. UI Rangkai sendiri (origin yang sama) tidak terpengaruh, dan curl atau skrip yang tidak mengirim header
 `Origin` maupun `Sec-Fetch-Site` tetap bisa memanggil API.
+
+Untuk mencegah DNS rebinding (domain penyerang yang diarahkan ke
+`127.0.0.1` sehingga halamannya dianggap se-origin), semua request yang
+header `Host`-nya bukan `localhost`, `*.localhost`, alamat IP, atau nama di
+`RANGKAI_ALLOWED_HOSTS` ditolak dengan `403`. Saat deploy dengan domain
+(misalnya lewat Dokploy), isi `RANGKAI_ALLOWED_HOSTS` dengan domain itu.
+Pratinjau (`GET .../preview`) yang diminta dari situs lain hanya dilayani
+dari cache, jadi halaman lain tidak bisa memicu ffmpeg.
 
 Rangkai tidak punya login. Proteksi ini tidak menggantikan pembatasan siapa
 yang bisa membuka alamat server.
@@ -125,8 +147,31 @@ dan output yang memakainya diproses ulang otomatis saat server start.
 Klip yang lebih baru ditandai `duplicate_of` klip yang lebih lama. Render
 diblokir sampai pengguna menghapus salah satunya atau menandai "Bukan duplikat".
 
+**Cek visual**. Setelah normalisasi dibuat kartu visual 2×2 (empat cuplikan
+gambar) per klip, dan diperiksa apakah awal klip gelap/hitam atau akhirnya
+gambar diam. Hasilnya hanya peringatan di kartu klip; tidak memengaruhi skor
+AI maupun render, dan bila gagal klip tetap siap. Klip lama dicek belakangan
+oleh worker setelah semua klip dan output selesai.
+
 **Render** (per kombinasi). Klip yang sudah dinormalisasi disambung dengan
 demuxer concat FFmpeg (`-c copy`), jadi satu video selesai dalam hitungan detik.
+
+**Pratinjau** (per kombinasi, tanpa render). Tombol **Putar** menyambung
+klip ternormalisasi dengan cara yang sama (`-c copy`, tanpa subtitle) ke file
+cache di `data/projects/<id>/previews/`. Permintaan berikutnya memakai file
+itu; klip yang dinormalisasi ulang otomatis memakai file baru. Paling banyak
+dua pratinjau dirakit bersamaan, cache dibatasi 40 file per proyek, dan
+seluruh cache proyek dihapus saat salah satu kliknya dihapus. Subtitle
+pratinjau dikirim terpisah sebagai WebVTT dari transkrip yang sudah diedit.
+
+Render bisa untuk semua kombinasi atau hanya yang dicentang. Output diantrikan
+sesuai urutan yang dicentang (tanpa centang: urutan saran AI bila aktif), dan
+render berikutnya masuk di belakang antrian. Output kombinasi
+lain yang sudah ada tidak disentuh. Bila kombinasi lama tidak berlaku lagi
+(misalnya CTA baru ditambahkan ke proyek dua segmen), output lamanya dihapus
+saat Render berikutnya, **kecuali** yang sudah ditandai **Simpan**: video itu
+dipertahankan dengan tanda usang dan tetap masuk ZIP pilihan. Jumlah yang
+dihapus dan dipertahankan ditampilkan setelah Render.
 
 **Transkrip dan subtitle** (butuh `RANGKAI_STT_MODEL`). Setelah klip siap,
 audionya diambil sebagai FLAC lalu dikirim ke endpoint
@@ -159,12 +204,20 @@ adalah transkrip ucapan setiap klip.
 diputar berurutan (H → B, B → C) diperiksa sekali, lalu hasilnya dipakai semua
 video yang memuat sambungan itu. Video tiga segmen juga diberi satu cek fakta
 H … C, supaya hook dan CTA tidak saling bertentangan walau masing-masing
-nyambung dengan body. Jadi proyek 5 × 5 × 5 (125 video) cukup 75 panggilan AI.
+nyambung dengan body. Jadi proyek 5 × 5 × 5 (125 video) cukup 75 panggilan AI
+untuk sambungan.
 
-**AI tidak memberi skor.** AI hanya menyebut kode masalah (misalnya produk
-berbeda, merujuk hal yang belum disebut, kalimat diulang) beserta kutipan
-persis dari transkrip. Server membuang kutipan yang tidak ada di transkrip,
-lalu menghitung skor 0–100 sendiri dari bobot setiap kode. Hasilnya:
+**Penilaian berjalan sebelum render, setelah disusun.** Sambungan diturunkan
+dari klip yang ada, bukan dari video yang sudah dirender. AI mulai menilai
+proyek setelah **Susun kombinasi** ditekan (atau Render pertama, untuk proyek
+lama), lalu saran muncul tanpa perlu render. Klip yang gagal diproses atau
+ditandai duplikat tidak ikut dinilai.
+
+**Skor sambungan dihitung server, bukan AI.** Untuk setiap sambungan AI hanya
+menyebut kode masalah (misalnya produk berbeda, merujuk hal yang belum
+disebut, kalimat diulang) beserta kutipan persis dari transkrip. Server
+membuang kutipan yang tidak ada di transkrip, lalu menghitung skor 0–100
+sendiri dari bobot setiap kode. Hasilnya:
 
 - **Cocok**: tidak ada masalah yang terbukti.
 - **Cek dulu**: ada masalah ringan.
@@ -184,6 +237,18 @@ Kutipan diambil dari transkrip asli, bukan dari tulisan AI, jadi ejaan dan
 tanda bacanya sama dengan transkrip. Rinciannya ada di
 [docs/api.md](docs/api.md#penilaian-ai).
 
+**AI juga mengurutkan lanjutan.** Untuk setiap hook, semua body dikirim
+sekaligus dan AI memberi nilai **kuat**, **cukup**, atau **lemah** beserta
+alasan singkat dan kutipan; begitu juga setiap body terhadap semua CTA. Itu
+satu panggilan per klip asal (proyek 5 × 5 × 5: 10 panggilan tambahan).
+Nilai `kuat` atau `lemah` tanpa kutipan yang terbukti ada di transkrip
+diturunkan ke `cukup`. Hasilnya menjadi **kecocokan** setiap kombinasi
+(rata-rata nilai sambungannya), yang terpisah dari skor dan label di atas
+dan hanya dipakai untuk mengurutkan saran. Bila AI bilang sambungan `kuat`
+padahal penilaian sambungannya menemukan masalah, kombinasi itu diberi tanda
+**Periksa sambungan** (berbeda dari label **Cek dulu**). Rinciannya ada di
+[docs/api.md](docs/api.md#urutan-lanjutan).
+
 **Kamu yang memutuskan.** AI tidak pernah membuang atau menahan video. Hasil
 dibagi ke tab **Belum dipilih**, **Disimpan**, dan **Dibuang**; klik
 **Simpan** atau **Buang** per video, atau **Simpan semua yang cocok** sekaligus.
@@ -192,8 +257,19 @@ yang disimpan, sedangkan **Unduh semua (ZIP)** tetap berisi semua video.
 
 Catatan perilaku:
 
-- Penilaian berjalan di latar belakang, satu sambungan sekaligus, dan tidak
-  pernah menahan render. Hasilnya muncul sendiri di halaman proyek.
+- Penilaian berjalan di latar belakang, satu panggilan sekaligus (urutan
+  lanjutan lebih dulu, lalu sambungan), dan tidak pernah menahan render.
+  Hasilnya muncul sendiri di halaman proyek.
+- **Lonjakan sekali setelah upgrade.** Karena proyek yang belum dirender kini
+  juga dinilai, start pertama versi ini menilai semua proyek yang sudah ada
+  (terbaru dulu), termasuk yang belum pernah dirender. Jumlah panggilannya sama
+  dengan bila setiap proyek di-Render semua, ditambah urutan lanjutan; hasil
+  yang sudah ada tetap dipakai ulang. Kosongkan `RANGKAI_LLM_MODEL` sementara
+  bila belum ingin membayar biaya itu.
+- Video yang salah satu kliknya gagal diproses atau ditandai duplikat kini
+  tampil tanpa label AI (sebelumnya **Tidak dinilai** atau **Menunggu AI…**),
+  karena kombinasinya tidak ikut dinilai. Video usang yang disimpan juga
+  tampil tanpa label AI.
 - Hasil disimpan per isi teks, jadi dipakai ulang juga di proyek lain.
   Mengedit atau mengulang transkrip membuat sambungannya dinilai ulang;
   perubahan yang hanya menyangkut huruf besar, jumlah spasi, atau tanda baca
@@ -210,25 +286,61 @@ Catatan perilaku:
   tidak menahan sambungan lain dan tidak diulang terus.
 - Bila hasil penilaian gagal disimpan ke database, penilaian juga dijeda
   sekitar 2 menit.
-- Penilaian yang gagal dicoba lagi saat **Render** diklik atau saat server
-  restart.
+- Penilaian dan urutan yang gagal dicoba lagi saat **Render** diklik atau saat
+  server restart.
 - Menghapus proyek atau klip membuat antrean penilaian dipindai ulang, jadi
   tidak ada panggilan AI untuk sambungan yang kliknya sudah dihapus.
 - Tanpa LLM, tab, Simpan/Buang, dan ZIP pilihan tetap berfungsi; hanya label
   AI yang tidak tampil.
 
+## Asisten AI
+
+Panel obrolan di halaman proyek. Kamu bisa bertanya, misalnya "kenapa C2
+diawali hitam?" atau "kombinasi mana yang paling nyambung?". Asisten
+menjawab dari data proyek (klip, transkrip, penilaian sambungan, daftar
+kombinasi, video hasil), dan setiap langkahnya tampil langsung di panel.
+
+- **Tidak ada variabel baru.** Asisten aktif bila `RANGKAI_AI_BASE_URL` dan
+  `RANGKAI_LLM_MODEL` diisi (plus `RANGKAI_AI_API_KEY` bila layanannya
+  butuh key). Tidak butuh `RANGKAI_STT_MODEL`, tetapi tanpa transkrip
+  asisten tidak bisa membaca isi ucapan klip. Saat tidak aktif, panel
+  menampilkan alasannya dan fitur lain tetap berjalan normal.
+- **Aksi selalu lewat persetujuan.** Asisten hanya *mengusulkan* aksi
+  (potong klip, buang awal hitam atau akhir beku, atur volume, edit atau
+  ulangi transkrip, susun atau render kombinasi, tandai video Simpan/Buang).
+  Usulan tampil sebagai kartu dengan tombol **Jalankan** dan **Batal**, dan
+  baru dijalankan setelah kamu menekan Jalankan. **Hentikan** menghentikan
+  asisten kapan saja.
+- **Potongan tidak merusak file asli.** Potong klip dan atur volume hanya
+  menyimpan jendela waktu dan penguatan, lalu klip dinormalisasi ulang dari
+  file upload asli. Potongan bisa dikembalikan kapan saja.
+- Satu asisten bekerja per proyek, dan paling banyak dua proyek sekaligus
+  di satu server. Menghapus proyek menghentikan asistennya lebih dulu.
+- Riwayat percakapan disimpan per proyek di database SQLite Rangkai dan ikut
+  terhapus bersama proyeknya. API key tidak pernah dikirim ke browser atau ditulis ke log.
+- **Reverse proxy.** Aktivitas asisten dikirim lewat Server-Sent Events
+  (`GET /api/projects/{id}/agent/stream`). Proxy di depan Rangkai harus
+  meneruskannya tanpa buffer: Traefik (Dokploy) sudah begitu secara bawaan;
+  untuk nginx, server sudah mengirim `X-Accel-Buffering: no`, atau matikan
+  `proxy_buffering` untuk lokasi itu. Server mengirim ping setiap 15 detik,
+  jadi batas idle proxy minimal 30 detik sudah aman. Bila stream tetap
+  tertahan, UI otomatis pindah ke polling.
+
+Rincian rute ada di [docs/api.md](docs/api.md#asisten-ai).
+
 ## Struktur
 
 ```
 cmd/server/        → entry point (main.go)
-internal/ai/       → client API kompatibel OpenAI (transkrip Whisper dan penilaian sambungan klip)
+internal/agent/    → Asisten AI: loop percakapan dengan model, alat baca, usulan aksi, dan event untuk UI
+internal/ai/       → client API kompatibel OpenAI (transkrip Whisper, penilaian sambungan, urutan lanjutan klip, dan chat asisten)
 internal/api/      → HTTP handler (kontrak: docs/api.md)
 internal/combo/    → menghitung kombinasi Hook × Body × CTA
 internal/config/   → konfigurasi dari environment variable dan file .env
 internal/dedup/    → menandai klip yang rekamannya sama
 internal/disk/     → membaca sisa ruang disk
-internal/media/    → ffprobe, pangkas jeda, kenyaringan, normalisasi, sidik jari, concat, burn subtitle
-internal/score/    → turunan pasangan klip, verifikasi kutipan, dan rumus skor AI
+internal/media/    → ffprobe, pangkas jeda, kenyaringan, normalisasi, sidik jari, cek visual, concat, burn subtitle
+internal/score/    → turunan kombinasi dan pasangan klip, verifikasi kutipan, rumus skor AI, dan urutan saran
 internal/storage/  → letak file di folder data
 internal/store/    → database SQLite (tanpa CGO) yang sekaligus menjadi antrian
 internal/subtitle/ → memecah transkrip jadi baris subtitle, menulis ASS/SRT
@@ -248,5 +360,8 @@ membuat server crash terus-menerus.
    percobaan ulang, jeda antrian saat disk penuh, transkrip Whisper + subtitle
    otomatis (selesai)
 3. **Fase 3**: AI menilai kecocokan sambungan antar klip, lalu kamu pilih sendiri video yang disimpan (selesai)
-4. **Fase 4**: generator naskah, caption/hashtag sosmed, BGM ducking
-5. **Terakhir**: Dockerfile untuk deploy di Dokploy
+4. **Prioritas berikutnya** — [Virtual Timeline](docs/virtual-timeline.md),
+   preview langsung, dan penyuntingan per draf. Lanjutkan dengan
+   [penyusunan draf oleh AI dan ranking](docs/ranking.md), lalu ekspor pilihan.
+5. **Rencana lanjutan** — generator naskah, caption/hashtag sosmed, BGM ducking
+6. **Terakhir**: Dockerfile untuk deploy di Dokploy

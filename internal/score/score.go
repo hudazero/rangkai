@@ -1,6 +1,8 @@
 // Package score adalah satu sumber kebenaran penilaian AI sambungan klip:
-// turunan pasangan dari output, teks yang dikirim ke AI, kunci input,
-// verifikasi kutipan, serta rumus skor dan label. Dipakai oleh API (tampilan)
+// turunan pasangan dari kombinasi klip, teks yang dikirim ke AI, kunci
+// input, verifikasi kutipan, serta rumus skor dan label. Paket ini juga
+// memvalidasi urutan lanjutan (RankSlot) dan menggabungkan keduanya per
+// kombinasi. Dipakai oleh API (tampilan)
 // dan worker (antrian penilaian), jadi aturannya tidak ditulis dua kali.
 //
 // AI hanya mengembalikan kode masalah dan kutipan. Paket ini membuang
@@ -79,8 +81,11 @@ type Issue struct {
 // Pairs menurunkan pasangan yang dinilai dari satu output: setiap dua klip
 // yang diputar berurutan (sambung), ditambah hook…CTA (fakta) bila output
 // memakai tiga segmen. Urutannya sambungan dulu, lalu fakta.
-func Pairs(o store.Output) []Pair {
-	ids := o.ClipIDs()
+func Pairs(o store.Output) []Pair { return PairsOf(o.ClipIDs()) }
+
+// PairsOf adalah Pairs untuk daftar id klip berurutan (urutan putar), mis.
+// ComboRef.ClipIDs.
+func PairsOf(ids []int64) []Pair {
 	var pairs []Pair
 	for i := 0; i+1 < len(ids); i++ {
 		pairs = append(pairs, Pair{From: ids[i], To: ids[i+1], Kind: ai.PairSambung})
@@ -260,6 +265,7 @@ type codeDef struct {
 // atau aturan Check harus disertai kenaikan ai.PairPromptVersion; mengubah
 // bobot atau judul tidak perlu.
 var codes = map[string]codeDef{
+	"visual_putus":       {title: "Sambungan visual perlu dicek (deskripsi AI)", weight: 25, sambungOnly: true, needA: true, needB: true, distinct: true},
 	"produk_beda":        {title: "Produk berbeda", weight: 100, heavy: true, needA: true, needB: true, distinct: true},
 	"fakta_bertentangan": {title: "Fakta bertentangan", weight: 100, heavy: true, needA: true, needB: true, distinct: true},
 	"rujukan_hilang":     {title: "Merujuk hal yang belum disebut", weight: 45, sambungOnly: true, needB: true},
@@ -295,24 +301,39 @@ func canonCode(s string) string {
 // teks a/b yang cocok, bukan tulisan AI. Hasilnya tidak pernah nil, supaya
 // JSON-nya "[]".
 func Check(kind ai.PairKind, raw []ai.PairIssue, a, b string) []Issue {
+	return CheckPair(ai.PairInput{Kind: kind, A: a, B: b}, raw)
+}
+
+func CheckPair(in ai.PairInput, raw []ai.PairIssue) []Issue {
+	kind, a, b := in.Kind, in.A, in.B
 	ha, hb := newHaystack(a), newHaystack(b)
 	out := []Issue{}
 	used := map[string]bool{}
 	for _, r := range raw[:min(len(raw), maxIssues)] {
 		code := canonCode(r.Code)
+		if (a == "" || b == "") && in.EndA != "" && in.StartB != "" && code != "visual_putus" {
+			continue
+		}
 		def, ok := codes[code]
 		if !ok || (def.sambungOnly && kind != ai.PairSambung) || used[code] {
 			continue
 		}
 		qa, qb := cleanQuote(r.QuoteA), cleanQuote(r.QuoteB)
+		left, right := ha, hb
+		if code == "visual_putus" {
+			if in.EndA == "" || in.StartB == "" || len(strings.Fields(norm(qa))) < 2 || len(strings.Fields(norm(qb))) < 2 {
+				continue
+			}
+			left, right = newHaystack(in.EndA), newHaystack(in.StartB)
+		}
 		is := Issue{Code: code}
 		if def.needA {
-			if is.QuoteA, ok = ha.find(qa); !ok {
+			if is.QuoteA, ok = left.find(qa); !ok {
 				continue
 			}
 		}
 		if def.needB {
-			if is.QuoteB, ok = hb.find(qb); !ok {
+			if is.QuoteB, ok = right.find(qb); !ok {
 				continue
 			}
 		}

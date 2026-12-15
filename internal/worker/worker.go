@@ -8,11 +8,14 @@ package worker
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +36,14 @@ import (
 // idlePoll adalah jeda pengecekan antrian saat tidak ada sinyal Wake.
 const idlePoll = 3 * time.Second
 
+const (
+	// visualTimeout membatasi satu langkah pemeriksaan visual (kartu atau
+	// detektor) supaya file aneh tidak menahan worker.
+	visualTimeout = 60 * time.Second
+	// maxVisualErrRunes membatasi panjang visual_error yang disimpan.
+	maxVisualErrRunes = 300
+)
+
 // Options mengatur Worker.
 type Options struct {
 	// Workers adalah jumlah goroutine (minimal 1).
@@ -52,19 +63,29 @@ type Options struct {
 	Scorer PairScorer
 }
 
+type clipDescriber interface {
+	DescribeClip(context.Context, []byte, []float64) (ai.Visual, error)
+}
+
 // Transcriber membuat transkrip dari file audio. Dipenuhi oleh *ai.Client;
 // tes memakai tiruan.
 type Transcriber interface {
 	Transcribe(ctx context.Context, audioPath string, opts ai.TranscribeOptions) (ai.Transcript, error)
 }
 
-// PairScorer menilai satu pasangan klip dengan LLM. Dipenuhi oleh
-// *ai.Client; tes memakai tiruan.
+// PairScorer menilai satu pasangan klip dan mengurutkan lanjutan satu klip
+// asal dengan LLM. Dipenuhi oleh *ai.Client; tes memakai tiruan.
 type PairScorer interface {
 	ScorePair(ctx context.Context, in ai.PairInput) ([]ai.PairIssue, error)
 	// ScoreVersion ikut dihitung ke input_key: berubah berarti semua
 	// pasangan dinilai ulang.
 	ScoreVersion() string
+	// RankSlot mengurutkan semua kandidat segmen berikutnya sebagai
+	// lanjutan satu klip asal.
+	RankSlot(ctx context.Context, in ai.RankInput) ([]ai.RankItem, error)
+	// RankVersion ikut dihitung ke input_key slot, terpisah dari
+	// ScoreVersion. "" berarti slot tidak diurutkan.
+	RankVersion() string
 }
 
 // Worker memproses antrian klip dan output dengan beberapa goroutine.
@@ -94,17 +115,40 @@ type Worker struct {
 	// lama menjawab atau error server); hanya di memori, jadi hilang saat
 	// restart. scoreAnswers bertambah setiap kali AI menjawab dan
 	// scoreLastOK berarti panggilan AI terakhir dijawab; keduanya bukti
-	// bahwa layanan AI sehat (lihat handleScoreError).
+	// bahwa layanan AI sehat (lihat handleScoreError). rankJobs (urutan
+	// lanjutan) selalu dikerjakan sebelum scoreJobs (pasangan).
+	rankJobs     []score.RankJob
+	describer    clipDescriber
+	visionJobs   []visionJob
+	visionSkip   map[int64]int64
+	visionOff    bool
+	visionRetry  time.Time
+	rankChanged  bool
 	scoreJobs    []score.Job
 	scoreScanAt  time.Time
 	tempFails    map[string]pairFail
 	scoreAnswers uint64
 	scoreLastOK  bool
 
+	// renderMu memastikan hanya satu output dirender pada satu waktu,
+	// walaupun Workers lebih dari satu: output diambil satu per satu sesuai
+	// urutan antrian (queue_pos, lihat store.ClaimQueuedOutput), jadi
+	// kartu video muncul berurutan. Goroutine lain tetap memproses klip dan
+	// pemeriksaan visual selama satu render berjalan.
+	renderMu sync.Mutex
+
 	// clipLocks mencegah dua render membakar subtitle klip yang sama
+	// bersamaan, dan pemeriksaan visual menulis kartu klip yang sama
 	// bersamaan.
 	lockMu    sync.Mutex
 	clipLocks map[int64]*clipLock
+
+	// visualBusy berisi klip yang sedang di-backfill goroutine render lain;
+	// visualSkip berisi klip yang hasil backfill-nya gagal disimpan, supaya
+	// tidak diambil terus sampai restart. Keduanya dilindungi visualMu.
+	visualMu   sync.Mutex
+	visualBusy map[int64]bool
+	visualSkip map[int64]bool
 }
 
 type clipLock struct {
@@ -116,20 +160,24 @@ type clipLock struct {
 func New(st *store.Store, tools media.Tools, layout storage.Layout, log *slog.Logger, o Options) *Worker {
 	o.Workers = max(1, o.Workers)
 	w := &Worker{
-		store:     st,
-		tools:     tools,
-		layout:    layout,
-		log:       log,
-		opts:      o,
-		wake:      make(chan struct{}, o.Workers),
-		sttWake:   make(chan struct{}, 1),
-		scoreWake: make(chan struct{}, 1),
-		tempFails: map[string]pairFail{},
-		clipLocks: map[int64]*clipLock{},
+		store:      st,
+		tools:      tools,
+		layout:     layout,
+		log:        log,
+		opts:       o,
+		wake:       make(chan struct{}, o.Workers),
+		sttWake:    make(chan struct{}, 1),
+		scoreWake:  make(chan struct{}, 1),
+		tempFails:  map[string]pairFail{},
+		visionSkip: map[int64]int64{},
+		clipLocks:  map[int64]*clipLock{},
+		visualBusy: map[int64]bool{},
+		visualSkip: map[int64]bool{},
 	}
 	if o.Scorer != nil {
-		// Pindai sekali saat start supaya pasangan yang belum dinilai
-		// sebelum server mati langsung dikerjakan.
+		w.describer, _ = o.Scorer.(clipDescriber)
+		// Pindai sekali saat start supaya pasangan dan slot yang belum
+		// dinilai sebelum server mati langsung dikerjakan.
 		w.scoreDirty.Store(true)
 	}
 	return w
@@ -216,7 +264,10 @@ func poll(ctx context.Context, wake <-chan struct{}, next func(context.Context) 
 }
 
 // next mengerjakan satu pekerjaan. Klip didahulukan karena render
-// membutuhkan klip yang sudah siap. Mengembalikan false bila antrian kosong.
+// membutuhkan klip yang sudah siap; pemeriksaan visual klip lama (backfill)
+// paling akhir supaya tidak bersaing dengan render. Output hanya diambil
+// bila tidak ada output lain yang sedang dirender (renderMu). Mengembalikan
+// false bila antrian kosong.
 func (w *Worker) next(ctx context.Context) bool {
 	if !w.enoughDisk() {
 		return false
@@ -232,16 +283,33 @@ func (w *Worker) next(ctx context.Context) bool {
 		return true
 	}
 
-	out, ok, err := w.store.ClaimQueuedOutput(ctx)
+	rendered, err := w.nextOutput(ctx)
 	if err != nil {
 		w.logClaimError(ctx, err)
 		return false
 	}
-	if ok {
-		w.renderOutput(ctx, out)
+	if rendered {
 		return true
 	}
-	return false
+	return w.backfillVisual(ctx)
+}
+
+// nextOutput mengambil dan merender satu output dari antrian, satu per
+// satu. Bila goroutine lain sedang merender, langsung kembali tanpa
+// mengambil apa pun supaya goroutine ini bisa mengerjakan backfill visual;
+// goroutine yang sedang merender akan mengambil output berikutnya sendiri
+// setelah selesai.
+func (w *Worker) nextOutput(ctx context.Context) (rendered bool, err error) {
+	if !w.renderMu.TryLock() {
+		return false, nil
+	}
+	defer w.renderMu.Unlock()
+	out, ok, err := w.store.ClaimQueuedOutput(ctx)
+	if err != nil || !ok {
+		return false, err
+	}
+	w.renderOutput(ctx, out)
+	return true, nil
 }
 
 // enoughDisk memeriksa sisa ruang disk sebelum mengambil pekerjaan, dan
@@ -292,6 +360,15 @@ func (w *Worker) processClip(ctx context.Context, c store.Clip) {
 			w.afterShutdown(func(ctx context.Context) error { return w.store.RequeueClip(ctx, c.ID) })
 			return
 		}
+		if errors.Is(err, errClipInUse) {
+			// File klip lama masih dibuka proses lain (biasanya render di
+			// Windows). Bukan kegagalan klip: antrikan ulang tanpa menambah
+			// attempts dan coba lagi sebentar lagi.
+			log.Warn("file klip masih dipakai, normalisasi diulang", "err", err)
+			w.afterShutdown(func(ctx context.Context) error { return w.store.RequeueClip(ctx, c.ID) })
+			time.AfterFunc(inUseRetryDelay, w.Wake)
+			return
+		}
 		log.Warn("klip gagal diproses", "err", err)
 		if err := w.store.FailClip(ctx, c.ID, media.NormVersion, redactRoot(err.Error(), w.layout.Root)); err != nil {
 			log.Error("gagal menyimpan status klip", "err", err)
@@ -299,9 +376,8 @@ func (w *Worker) processClip(ctx context.Context, c store.Clip) {
 		return
 	}
 
-	found, err := w.store.FinishClip(ctx, c.ID, info)
-	if err != nil {
-		log.Error("gagal menyimpan hasil klip", "err", err)
+	found, ok := w.saveClip(ctx, log, c.ID, info)
+	if !ok {
 		return
 	}
 	if !found {
@@ -326,6 +402,9 @@ func (w *Worker) processClip(ctx context.Context, c store.Clip) {
 			log.Error("gagal memeriksa duplikat", "err", err)
 		}
 	}
+	if w.opts.Scorer != nil {
+		w.wakeScore()
+	}
 }
 
 func (w *Worker) normalizeClip(ctx context.Context, c store.Clip) (store.ClipMedia, error) {
@@ -343,21 +422,27 @@ func (w *Worker) normalizeClip(ctx context.Context, c store.Clip) (store.ClipMed
 		return store.ClipMedia{}, fmt.Errorf("file tidak bisa dibaca sebagai video: %w", err)
 	}
 
-	plan, err := w.tools.Plan(ctx, in, p, project.TrimSilence)
+	// Potongan manual (edit_*) menggantikan pangkas jeda otomatis; volume
+	// tambahan ditambahkan ke penguatan normalisasi.
+	plan, err := w.tools.PlanWith(ctx, in, p, media.PlanOptions{
+		TrimSilence: project.TrimSilence,
+		Window:      editWindow(c, p.Duration),
+		ExtraGainDB: c.EditGainDB,
+	})
 	if err != nil {
 		return store.ClipMedia{}, err
 	}
 
 	final := w.layout.Clip(c.ProjectID, c.ID)
-	tmp := final + ".tmp"
+	tmp := tempPath(final)
 	defer os.Remove(tmp)
 
 	opts := media.NormalizeOptions{Width: project.Width, Height: project.Height, FPS: project.FPS}
 	if err := w.tools.Normalize(ctx, in, tmp, p, plan, opts); err != nil {
 		return store.ClipMedia{}, err
 	}
-	if err := os.Rename(tmp, final); err != nil {
-		return store.ClipMedia{}, fmt.Errorf("menyimpan klip: %w", err)
+	if err := renameRetry(ctx, tmp, final); err != nil {
+		return store.ClipMedia{}, err
 	}
 
 	info := store.ClipMedia{
@@ -373,7 +458,12 @@ func (w *Worker) normalizeClip(ctx context.Context, c store.Clip) (store.ClipMed
 		// Diantrikan dalam UPDATE yang sama dengan status siap, supaya output
 		// bersubtitle tidak sempat dirender sebelum transkripnya ada.
 		QueueTranscript: w.opts.STT != nil,
+		SrcDuration:     p.Duration,
 	}
+	// c adalah baris saat klaim, jadi berisi nilai lama sebelum diproses.
+	same := sameSpan(c, plan, info.DurationSec)
+	info.KeepTranscript = same && c.TranscriptStatus == store.TranscriptDone
+	info.KeepVision = same && c.NormVersion == media.NormVersion
 
 	// Sidik jari hanya untuk deteksi duplikat: kalau gagal, klip tetap bisa
 	// dipakai, hanya tidak ikut dicek.
@@ -385,7 +475,306 @@ func (w *Worker) normalizeClip(ctx context.Context, c store.Clip) (store.ClipMed
 	} else if info.Fingerprint, err = fp.MarshalBinary(); err != nil {
 		w.log.Warn("gagal menyimpan sidik jari klip", "klip", c.ID, "err", err)
 	}
+
+	// Kartu visual dan detektor hanya informasi: kegagalannya dicatat di
+	// visual_error, klip tetap siap.
+	info.Visual = w.inspectVisual(ctx, c, final, info.DurationSec)
+	if ctx.Err() != nil {
+		return store.ClipMedia{}, ctx.Err()
+	}
 	return info, nil
+}
+
+// editWindow mengubah potongan manual klip menjadi jendela media. nil bila
+// klip tidak dipotong manual; batas yang kosong berarti awal (0) atau akhir
+// file asli (total).
+func editWindow(c store.Clip, total float64) *media.Window {
+	if c.EditStart == nil && c.EditEnd == nil {
+		return nil
+	}
+	win := media.Window{Start: 0, End: total}
+	if c.EditStart != nil {
+		win.Start = *c.EditStart
+	}
+	if c.EditEnd != nil {
+		win.End = *c.EditEnd
+	}
+	return &win
+}
+
+// sameSpan: bagian file asli yang dipakai tidak berubah (awal dan durasi sama
+// dalam 1 ms), misalnya saat hanya volume yang diubah. Transkrip dan analisis
+// gambar lama masih cocok. c adalah baris klaim (nilai lama).
+func sameSpan(c store.Clip, plan media.Plan, dur float64) bool {
+	const eps = 0.001
+	return math.Abs(plan.Start-c.TrimStartSec) <= eps &&
+		math.Abs(dur-c.DurationSec) <= eps
+}
+
+// errClipInUse menandai file klip yang tidak bisa diganti karena masih
+// dibuka proses lain setelah semua percobaan renameRetry.
+var errClipInUse = errors.New("file klip masih dipakai proses lain")
+
+// Variabel paket supaya tes bisa menyuntik rename palsu dan jeda pendek.
+var (
+	// rename dipakai renameRetry; os.Rename di produksi.
+	rename = os.Rename
+	// renameFirstDelay adalah jeda sebelum percobaan kedua; naik dua kali
+	// lipat sampai renameMaxDelay.
+	renameFirstDelay = 200 * time.Millisecond
+	renameMaxDelay   = 2 * time.Second
+	// inUseRetryDelay adalah jeda sebelum worker dibangunkan lagi setelah
+	// klip diantrikan ulang karena filenya masih dipakai.
+	inUseRetryDelay = 5 * time.Second
+)
+
+// renameMaxAttempts adalah jumlah percobaan rename. Dengan jeda 200 ms naik
+// dua kali lipat sampai 2 dtk, totalnya sekitar 13 dtk (≤ 15 dtk).
+const renameMaxAttempts = 10
+
+// renameRetry mengganti final dengan tmp. Di Windows rename ke file yang
+// sedang dibuka (misalnya dibaca FFmpeg render) bisa gagal sementara, jadi
+// galat rename diulang dengan jeda bertambah. File sementara yang hilang
+// tidak diulang. Berhenti bila ctx selesai (mengembalikan ctx.Err()). Bila
+// semua percobaan gagal, galatnya membungkus errClipInUse.
+func renameRetry(ctx context.Context, tmp, final string) error {
+	delay := renameFirstDelay
+	var err error
+	for i := range renameMaxAttempts {
+		if i > 0 {
+			t := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+			delay = min(delay*2, renameMaxDelay)
+		}
+		if err = rename(tmp, final); err == nil {
+			return nil
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("menyimpan klip: %w", err)
+		}
+	}
+	return fmt.Errorf("menyimpan klip: %w: %w", errClipInUse, err)
+}
+
+func tempPath(final string) string {
+	return fmt.Sprintf("%s.%s.tmp", final, strings.ToLower(rand.Text()[:10]))
+}
+
+// inspectVisual membuat kartu visual 2x2 dan menjalankan detektor awal hitam
+// / akhir beku untuk klip yang baru dinormalisasi (path, durasi dur).
+// Kegagalan tidak pernah membuat klip gagal: hasilnya tetap bertanda versi
+// media.VisualVersion dengan alasan di Error, supaya backfill tidak
+// mengulangnya. Bila ctx dibatalkan hasilnya kosong dan tidak berarti apa-apa.
+func (w *Worker) inspectVisual(ctx context.Context, c store.Clip, path string, dur float64) store.ClipVisual {
+	log := w.log.With("klip", c.ID, "label", c.Label, "proyek", c.ProjectID)
+	unlock := w.lockClip(c.ID)
+	defer unlock()
+
+	card := w.layout.ClipCard(c.ProjectID, c.ID)
+	tmp := tempPath(card)
+	defer os.Remove(tmp)
+
+	v, msgs := w.runVisual(ctx, log, path, dur, tmp)
+	if ctx.Err() != nil {
+		return store.ClipVisual{}
+	}
+	if v.HasCard {
+		if err := os.Rename(tmp, card); err != nil {
+			log.Warn("gagal menyimpan kartu visual klip", "err", err)
+			v.HasCard = false
+			msgs = append(msgs, "Kartu visual gagal disimpan: "+err.Error())
+		}
+	}
+	if !v.HasCard {
+		// Kartu lama milik file klip sebelumnya tidak boleh tampil lagi.
+		removeFile(log, card)
+	}
+	v.Error = w.visualErrText(msgs)
+	return v
+}
+
+// runVisual menulis kartu visual ke tmp lalu menjalankan detektor, masing-
+// masing dibatasi visualTimeout. HasCard berarti tmp berisi kartu baru yang
+// belum dipindah ke tempatnya; bila gagal, tmp sudah dihapus. msgs berisi
+// pesan gagal per langkah yang belum diredaksi (lihat visualErrText). Bila
+// ctx dibatalkan, pemanggil harus membuang hasilnya.
+func (w *Worker) runVisual(ctx context.Context, log *slog.Logger, path string, dur float64, tmp string) (v store.ClipVisual, msgs []string) {
+	v.Version = media.VisualVersion
+
+	stepCtx, cancel := context.WithTimeout(ctx, visualTimeout)
+	err := w.tools.MakeCard(stepCtx, path, dur, tmp)
+	cancel()
+	if ctx.Err() != nil {
+		removeFile(log, tmp)
+		return v, nil
+	}
+	if err != nil {
+		removeFile(log, tmp)
+		log.Warn("gagal membuat kartu visual klip", "err", err)
+		msgs = append(msgs, "Kartu visual gagal dibuat: "+visualStepErr(err))
+	} else {
+		v.HasCard = true
+	}
+
+	stepCtx, cancel = context.WithTimeout(ctx, visualTimeout)
+	check, err := w.tools.CheckVisual(stepCtx, path, dur)
+	cancel()
+	if ctx.Err() != nil {
+		return v, msgs
+	}
+	if err != nil {
+		log.Warn("gagal memeriksa visual klip", "err", err)
+		msgs = append(msgs, "Pemeriksaan visual gagal: "+visualStepErr(err))
+	} else {
+		v.BlackStart, v.FrozenEnd = check.BlackStart, check.FrozenEnd
+	}
+	return v, msgs
+}
+
+// visualStepErr menulis error satu langkah visual untuk pengguna. Batas
+// waktu ditulis dengan kata-kata, bukan "context deadline exceeded".
+func visualStepErr(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Sprintf("waktu habis (%d detik)", int(visualTimeout/time.Second))
+	}
+	return err.Error()
+}
+
+// visualErrText menggabungkan pesan gagal pemeriksaan visual menjadi
+// visual_error: path folder data dibuang (pesan ini tampil di UI, sama
+// seperti FailClip), spasi dirapikan, lalu dipotong maxVisualErrRunes rune.
+// "" bila tidak ada pesan.
+func (w *Worker) visualErrText(msgs []string) string {
+	if len(msgs) == 0 {
+		return ""
+	}
+	s := redactRoot(strings.Join(msgs, "; "), w.layout.Root)
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > maxVisualErrRunes {
+		return string(r[:maxVisualErrRunes]) + "…"
+	}
+	return s
+}
+
+// maxVisualSkip membatasi jumlah id yang dikirim ke NextVisualBackfill.
+const maxVisualSkip = 200
+
+// backfillVisual memeriksa visual satu klip siap yang belum diperiksa
+// dengan media.VisualVersion (klip dari sebelum fitur ini ada, atau versi
+// pemeriksaannya sudah lama). Hasil gagal tetap disimpan dengan versi baru
+// supaya tidak diulang. Mengembalikan false bila tidak ada klip yang perlu
+// diperiksa.
+func (w *Worker) backfillVisual(ctx context.Context) bool {
+	w.visualMu.Lock()
+	skip := make([]int64, 0, len(w.visualBusy)+len(w.visualSkip))
+	for id := range w.visualBusy {
+		skip = append(skip, id)
+	}
+	for id := range w.visualSkip {
+		if !w.visualBusy[id] {
+			skip = append(skip, id)
+		}
+	}
+	w.visualMu.Unlock()
+	if len(skip) > maxVisualSkip {
+		skip = skip[:maxVisualSkip]
+	}
+
+	c, ok, err := w.store.NextVisualBackfill(ctx, media.VisualVersion, skip)
+	if err != nil {
+		w.logClaimError(ctx, err)
+		return false
+	}
+	if !ok {
+		return false
+	}
+
+	w.visualMu.Lock()
+	if w.visualBusy[c.ID] {
+		// Daftar skip terpotong dan goroutine lain sedang memeriksa klip ini.
+		w.visualMu.Unlock()
+		return false
+	}
+	w.visualBusy[c.ID] = true
+	w.visualMu.Unlock()
+	defer func() {
+		w.visualMu.Lock()
+		delete(w.visualBusy, c.ID)
+		w.visualMu.Unlock()
+	}()
+
+	w.backfillClip(ctx, c)
+	return ctx.Err() == nil
+}
+
+// backfillClip memeriksa visual satu klip lalu menyimpannya dengan
+// SaveVisual. Kartu dipindah ke tempatnya sebelum hasil disimpan, jadi
+// has_card=1 di database tidak pernah menunjuk file yang belum ada.
+func (w *Worker) backfillClip(ctx context.Context, c store.Clip) {
+	log := w.log.With("klip", c.ID, "label", c.Label, "proyek", c.ProjectID)
+	path := w.layout.Clip(c.ProjectID, c.ID)
+	card := w.layout.ClipCard(c.ProjectID, c.ID)
+
+	// Lock dipegang dari pembuatan kartu sampai SaveVisual, sama dengan
+	// normalisasi ulang yang menulis kartu di bawah lock yang sama.
+	unlock := w.lockClip(c.ID)
+	defer unlock()
+
+	var v store.ClipVisual
+	if _, err := os.Stat(path); err != nil {
+		log.Warn("file klip tidak ditemukan untuk pemeriksaan visual", "err", err)
+		v = store.ClipVisual{Version: media.VisualVersion, Error: "File klip tidak ditemukan."}
+	} else {
+		tmp := tempPath(card)
+		defer os.Remove(tmp)
+		var msgs []string
+		v, msgs = w.runVisual(ctx, log, path, c.DurationSec, tmp)
+		if ctx.Err() != nil {
+			return
+		}
+		if v.HasCard {
+			if err := os.Rename(tmp, card); err != nil {
+				log.Warn("gagal menyimpan kartu visual klip", "err", err)
+				v.HasCard = false
+				msgs = append(msgs, "Kartu visual gagal disimpan: "+err.Error())
+			}
+		}
+		v.Error = w.visualErrText(msgs)
+	}
+
+	saved, err := w.store.SaveVisual(ctx, c.ID, v)
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		// Kartu yang sudah dipindah dibiarkan; pemeriksaan berikutnya
+		// menimpanya.
+		log.Error("gagal menyimpan pemeriksaan visual; klip ini dilewati sampai server di-restart", "err", err)
+		w.visualMu.Lock()
+		w.visualSkip[c.ID] = true
+		w.visualMu.Unlock()
+		return
+	}
+	if saved {
+		log.Debug("pemeriksaan visual klip selesai", "kartu", v.HasCard, "awal_hitam", v.BlackStart, "akhir_beku", v.FrozenEnd)
+		return
+	}
+	// Tidak tersimpan: klip dihapus, sedang diproses ulang, atau sudah
+	// diperiksa dengan versi ini. File klip, upload, dan file turunan lain
+	// tidak pernah disentuh di sini. Kartu yang barusan dibuat hanya dihapus
+	// bila klipnya sudah tidak ada; bila masih ada, kartunya akan ditimpa
+	// normalisasi ulang yang memegang lock berikutnya.
+	log.Debug("hasil pemeriksaan visual dibuang: klip berubah selama diperiksa")
+	if v.HasCard {
+		if _, err := w.store.GetClip(ctx, c.ID); errors.Is(err, store.ErrNotFound) {
+			removeFile(log, card)
+		}
+	}
 }
 
 func (w *Worker) renderOutput(ctx context.Context, o store.Output) {
@@ -405,9 +794,8 @@ func (w *Worker) renderOutput(ctx context.Context, o store.Output) {
 		return
 	}
 
-	found, err := w.store.FinishOutput(ctx, o.ID, o.Rev, duration, size)
-	if err != nil {
-		log.Error("gagal menyimpan hasil output", "err", err)
+	found, ok := w.saveOutput(ctx, log, o, duration, size)
+	if !ok {
 		return
 	}
 	if !found {
@@ -417,9 +805,101 @@ func (w *Worker) renderOutput(ctx context.Context, o store.Output) {
 	log.Info("render selesai", "durasi", fmt.Sprintf("%.1fs", duration), "waktu", time.Since(start).Round(time.Millisecond))
 }
 
+// Pesan yang disimpan bila pekerjaan sudah selesai tetapi hasilnya gagal
+// dicatat ke database.
+const (
+	msgClipSaveFailed   = "Klip selesai diproses tetapi hasilnya gagal disimpan. Hapus lalu upload ulang klip ini."
+	msgOutputSaveFailed = "Render selesai tetapi hasilnya gagal disimpan. Coba render ulang."
+)
+
+// saveCtx mengembalikan context untuk mencatat hasil pekerjaan yang sudah
+// selesai. Context ini tidak ikut batal saat server dimatikan: file hasilnya
+// sudah lengkap, jadi mencatatnya lebih baik daripada mengulang pekerjaan
+// (dan menambah attempts) saat server hidup lagi.
+func saveCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+}
+
+// saveClip mencatat klip yang sudah dinormalkan. Bila pencatatan gagal, klip
+// ditandai gagal supaya tidak tertahan di status processing sampai restart.
+// ok bernilai false bila hasilnya tidak tercatat.
+func (w *Worker) saveClip(ctx context.Context, log *slog.Logger, id int64, info store.ClipMedia) (found, ok bool) {
+	sctx, cancel := saveCtx(ctx)
+	defer cancel()
+	found, err := w.store.FinishClip(sctx, id, info)
+	if err == nil {
+		return found, true
+	}
+	log.Error("gagal menyimpan hasil klip", "err", err)
+	if err := w.store.FailClip(sctx, id, media.NormVersion, msgClipSaveFailed); err != nil {
+		log.Error("gagal menyimpan status klip", "err", err)
+	}
+	return false, false
+}
+
+// saveOutput mencatat output yang sudah dirender. Bila pencatatan gagal,
+// output ditandai gagal supaya tidak tertahan di status rendering sampai
+// restart. ok bernilai false bila hasilnya tidak tercatat.
+func (w *Worker) saveOutput(ctx context.Context, log *slog.Logger, o store.Output, duration float64, size int64) (found, ok bool) {
+	sctx, cancel := saveCtx(ctx)
+	defer cancel()
+	found, err := w.store.FinishOutput(sctx, o.ID, o.Rev, duration, size)
+	if err == nil {
+		return found, true
+	}
+	log.Error("gagal menyimpan hasil output", "err", err)
+	if err := w.store.FailOutput(sctx, o.ID, o.Rev, msgOutputSaveFailed); err != nil {
+		log.Error("gagal menyimpan status output", "err", err)
+	}
+	return false, false
+}
+
+func (w *Worker) exportDraft(ctx context.Context, o store.Output, project store.Project, tmp string) error {
+	job, err := w.store.DraftExport(ctx, o)
+	if err != nil {
+		return err
+	}
+	source := func(c store.DraftCut) media.VideoRange {
+		return media.VideoRange{Path: w.layout.Clip(o.ProjectID, c.ClipID), In: c.InFrame, Out: c.OutFrame}
+	}
+	parts := make([]media.TimelineSegment, len(job.Segments))
+	var titles []subtitle.Title
+	at := 0
+	for i, seg := range job.Segments {
+		parts[i] = media.TimelineSegment{VideoRange: source(seg.DraftCut), Volume: seg.Volume, Effects: seg.Effects}
+		for _, l := range seg.Layers {
+			switch l.Type {
+			case "video":
+				parts[i].Overlays = append(parts[i].Overlays, media.VideoOverlay{
+					VideoRange: source(*l.DraftCut), At: l.StartFrame, Position: l.Position, WidthPct: l.WidthPct,
+				})
+			case "text":
+				start := at + l.StartFrame
+				titles = append(titles, subtitle.Title{
+					StartFrame: start, EndFrame: start + l.Frames(), Text: l.Text, Position: l.Position, Style: l.Style,
+				})
+			}
+		}
+		at += seg.Advance()
+	}
+	assPath := ""
+	if len(job.Captions) > 0 || len(titles) > 0 {
+		assPath = tmp + ".ass"
+		ass := subtitle.TimelineASS(job.Captions, titles, project.FPS, subtitle.StyleFor(project.Width, project.Height))
+		defer os.Remove(assPath)
+		if err := os.WriteFile(assPath, []byte(ass), 0o600); err != nil {
+			return fmt.Errorf("menulis subtitle draf: %w", err)
+		}
+	}
+	if err := w.tools.RenderTimeline(ctx, parts, project.FPS, assPath, tmp); err != nil {
+		return err
+	}
+	return w.store.CheckDraft(ctx, o.ProjectID, job.Draft)
+}
+
 func (w *Worker) concatOutput(ctx context.Context, o store.Output) (duration float64, size int64, err error) {
 	var project store.Project
-	if o.Subtitles {
+	if o.Subtitles || o.IsDraft() {
 		if project, err = w.store.GetProject(ctx, o.ProjectID); err != nil {
 			return 0, 0, fmt.Errorf("membaca proyek: %w", err)
 		}
@@ -443,10 +923,15 @@ func (w *Worker) concatOutput(ctx context.Context, o store.Output) (duration flo
 	}
 
 	final := w.layout.Output(o.ProjectID, o.ID)
-	tmp := final + ".tmp"
+	tmp := tempPath(final)
 	defer os.Remove(tmp)
 
-	if err := w.tools.Concat(ctx, inputs, tmp); err != nil {
+	if o.IsDraft() {
+		err = w.exportDraft(ctx, o, project, tmp)
+	} else {
+		err = w.tools.Concat(ctx, inputs, tmp)
+	}
+	if err != nil {
 		return 0, 0, err
 	}
 	p, err := w.tools.Probe(ctx, tmp)
@@ -492,7 +977,7 @@ func (w *Worker) transcribeClip(ctx context.Context, c store.Clip) {
 			return
 		}
 		log.Warn("transkrip gagal", "err", err)
-		if err := w.store.FailTranscript(ctx, c.ID, redactRoot(err.Error(), w.layout.Root)); err != nil {
+		if err := w.store.FailTranscript(ctx, c.ID, w.transcriptErrText(err)); err != nil {
 			log.Error("gagal menyimpan status transkrip", "err", err)
 		}
 		// Output bersubtitle yang menunggu klip ini sekarang bisa diproses
@@ -512,6 +997,14 @@ func (w *Worker) transcribeClip(ctx context.Context, c store.Clip) {
 	}
 	log.Info("transkrip selesai", "bahasa", lang, "segmen", len(segs), "waktu", time.Since(start).Round(time.Millisecond))
 	w.Wake()
+}
+
+func (w *Worker) transcriptErrText(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return "Gagal menghubungi layanan AI"
+	}
+	return redactRoot(err.Error(), w.layout.Root)
 }
 
 // transcribe mengambil audio klip yang sudah dinormalisasi (jadi waktunya
@@ -583,7 +1076,7 @@ func (w *Worker) subtitledClip(ctx context.Context, p store.Project, c store.Cli
 	if err := os.WriteFile(assPath, []byte(ass), 0o644); err != nil {
 		return "", fmt.Errorf("menulis subtitle klip %s: %w", c.Label, err)
 	}
-	tmp := out + ".tmp"
+	tmp := tempPath(out)
 	defer os.Remove(tmp)
 	if err := w.tools.BurnSubtitles(ctx, plain, assPath, tmp, p.FPS); err != nil {
 		return "", fmt.Errorf("membakar subtitle klip %s: %w", c.Label, err)
@@ -594,8 +1087,10 @@ func (w *Worker) subtitledClip(ctx context.Context, p store.Project, c store.Cli
 
 	// Versi lama tidak terpakai lagi. Render lain yang kebetulan masih
 	// membacanya sudah ditandai untuk dirender ulang saat transkrip berubah.
+	// Hanya file subtitle (.sub-*) yang dihapus: audio transkrip dan kartu
+	// visual juga termasuk ClipDerived tetapi masih dipakai.
 	for _, old := range w.layout.ClipDerived(c.ProjectID, c.ID) {
-		if old != out && old != assPath && !strings.HasSuffix(old, ".stt.flac") {
+		if old != out && old != assPath && strings.Contains(filepath.Base(old), ".sub-") {
 			removeFile(w.log, old)
 		}
 	}

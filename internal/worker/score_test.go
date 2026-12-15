@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,18 +23,26 @@ import (
 	"rangkai/internal/subtitle"
 )
 
-// fakeScorer meniru *ai.Client untuk penilaian pasangan. answer nil berarti
-// AI tidak menemukan masalah.
+// fakeScorer meniru *ai.Client untuk penilaian pasangan dan urutan
+// lanjutan. answer nil berarti AI tidak menemukan masalah; rank nil berarti
+// AI menilai semua kandidat "cukup" tanpa kutipan. rankVersion kosong (bawaan)
+// mematikan urutan lanjutan, jadi tes pasangan tidak melihat job slot.
 type fakeScorer struct {
-	mu      sync.Mutex
-	calls   []ai.PairInput
-	answer  func(ai.PairInput) ([]ai.PairIssue, error)
-	version string
+	mu          sync.Mutex
+	calls       []ai.PairInput
+	answer      func(ai.PairInput) ([]ai.PairIssue, error)
+	version     string
+	rankVersion string
+	ranks       []ai.RankInput
+	rank        func(ai.RankInput) ([]ai.RankItem, error)
+	// order mencatat jenis setiap panggilan berurutan: "pasangan" atau "slot".
+	order []string
 }
 
 func (f *fakeScorer) ScorePair(_ context.Context, in ai.PairInput) ([]ai.PairIssue, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, in)
+	f.order = append(f.order, "pasangan")
 	answer := f.answer
 	f.mu.Unlock()
 	if answer == nil {
@@ -44,10 +53,42 @@ func (f *fakeScorer) ScorePair(_ context.Context, in ai.PairInput) ([]ai.PairIss
 
 func (f *fakeScorer) ScoreVersion() string { return f.version }
 
+func (f *fakeScorer) RankSlot(_ context.Context, in ai.RankInput) ([]ai.RankItem, error) {
+	f.mu.Lock()
+	f.ranks = append(f.ranks, in)
+	f.order = append(f.order, "slot")
+	rank := f.rank
+	f.mu.Unlock()
+	if rank == nil {
+		items := make([]ai.RankItem, len(in.Cands))
+		for i := range in.Cands {
+			items[i] = ai.RankItem{ID: fmt.Sprintf("K%d", i+1), Nilai: "cukup"}
+		}
+		return items, nil
+	}
+	return rank(in)
+}
+
+func (f *fakeScorer) RankVersion() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.rankVersion
+}
+
 func (f *fakeScorer) setAnswer(fn func(ai.PairInput) ([]ai.PairIssue, error)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.answer = fn
+}
+
+// setRank menyalakan urutan lanjutan dengan versi uji dan jawaban fn.
+func (f *fakeScorer) setRank(fn func(ai.RankInput) ([]ai.RankItem, error)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.rankVersion == "" {
+		f.rankVersion = "urut-uji-1"
+	}
+	f.rank = fn
 }
 
 func (f *fakeScorer) count() int {
@@ -60,6 +101,18 @@ func (f *fakeScorer) callsCopy() []ai.PairInput {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]ai.PairInput(nil), f.calls...)
+}
+
+func (f *fakeScorer) rankCalls() []ai.RankInput {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]ai.RankInput(nil), f.ranks...)
+}
+
+func (f *fakeScorer) orderCopy() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.order...)
 }
 
 // scoreEnv adalah worker dengan penilai tiruan di atas database sementara.
@@ -86,7 +139,20 @@ func newScoreEnv(t *testing.T) *scoreEnv {
 	return &scoreEnv{ctx: ctx, layout: layout, st: st, sc: sc, w: w}
 }
 
+// project membuat proyek yang sudah disusun (tombol "Susun kombinasi"),
+// jadi memenuhi syarat penilaian AI walau belum punya output.
 func (e *scoreEnv) project(t *testing.T, name string) store.Project {
+	t.Helper()
+	p := e.unarrangedProject(t, name)
+	if err := e.st.SetArranged(e.ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// unarrangedProject membuat proyek yang belum disusun. Proyek ini baru
+// dinilai AI setelah disusun atau setelah punya output.
+func (e *scoreEnv) unarrangedProject(t *testing.T, name string) store.Project {
 	t.Helper()
 	p, err := e.st.CreateProject(e.ctx, store.NewProject{Name: name, Width: 360, Height: 640, FPS: 30})
 	if err != nil {
@@ -114,6 +180,9 @@ func (e *scoreEnv) readyClip(t *testing.T, projectID int64, seg store.Segment, t
 	found, err := e.st.FinishClip(e.ctx, c.ID, store.ClipMedia{
 		DurationSec: 3, SrcWidth: 360, SrcHeight: 640, SrcFPS: 30,
 		HasAudio: audio, NormVersion: media.NormVersion, QueueTranscript: audio,
+		// Versi visual terbaru supaya backfill visual tidak mengambil klip
+		// ini di tes yang memakai Run (tanpa ffmpeg).
+		Visual: store.ClipVisual{Version: media.VisualVersion},
 	})
 	if err != nil || !found {
 		t.Fatalf("FinishClip = %v, %v", found, err)
@@ -223,6 +292,15 @@ func (e *scoreEnv) scores(t *testing.T, projectID int64) map[store.PairKey]store
 	return m
 }
 
+func (e *scoreEnv) slots(t *testing.T, projectID int64) map[int64]store.SlotRank {
+	t.Helper()
+	m, err := e.st.ListSlotRanks(e.ctx, projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
 func pk(a, b store.Clip) store.PairKey { return store.PairKey{From: a.ID, To: b.ID} }
 
 func decodeIssues(t *testing.T, ps store.PairScore) []score.Issue {
@@ -316,8 +394,10 @@ func TestScoreSkipsUnscorable(t *testing.T) {
 	if silent.TranscriptStatus != store.TranscriptSkipped || empty.TranscriptStatus != store.TranscriptDone {
 		t.Fatalf("status transkrip = %s/%s", silent.TranscriptStatus, empty.TranscriptStatus)
 	}
-	e.output(t, p.ID, &h, &silent, &c) // hanya fakta H…C yang bisa dinilai
-	e.output(t, p.ID, &h, &b, &empty)  // hanya sambung H→B yang bisa dinilai
+	// Kombinasi diturunkan dari klip (output tidak berpengaruh): H-silent-C
+	// dan H-silent-empty hanya memberi fakta H…C, H-B-empty hanya sambung
+	// H→B, H-B-C menambah sambung B→C.
+	e.output(t, p.ID, &h, &silent, &c)
 
 	e.drain(t)
 	calls := e.sc.callsCopy()
@@ -331,9 +411,10 @@ func TestScoreSkipsUnscorable(t *testing.T) {
 	want := map[string]bool{
 		string(ai.PairFakta) + "|" + score.Text(h) + "|" + score.Text(c):   true,
 		string(ai.PairSambung) + "|" + score.Text(h) + "|" + score.Text(b): true,
+		string(ai.PairSambung) + "|" + score.Text(b) + "|" + score.Text(c): true,
 	}
 	if len(calls) != len(want) || len(got) != len(want) {
-		t.Fatalf("panggilan = %+v, ingin hanya H…C (fakta) dan H→B (sambung)", calls)
+		t.Fatalf("panggilan = %+v, ingin hanya H…C (fakta), H→B, dan B→C (sambung)", calls)
 	}
 	for k := range want {
 		if !got[k] {
@@ -341,8 +422,8 @@ func TestScoreSkipsUnscorable(t *testing.T) {
 		}
 	}
 	rows := e.scores(t, p.ID)
-	if len(rows) != 2 {
-		t.Errorf("baris tersimpan = %d, ingin 2: %+v", len(rows), rows)
+	if len(rows) != 3 {
+		t.Errorf("baris tersimpan = %d, ingin 3: %+v", len(rows), rows)
 	}
 	for k := range rows {
 		if k.From == silent.ID || k.To == silent.ID || k.From == empty.ID || k.To == empty.ID {
@@ -592,8 +673,15 @@ func TestScoreCorruptCacheIgnored(t *testing.T) {
 	}
 
 	e.drain(t)
-	if e.sc.count() != 1 {
-		t.Errorf("cache rusak harus diabaikan: panggilan = %d, ingin 1", e.sc.count())
+	// Proyek "Lain" ikut dinilai (X→Y), jadi hitung panggilan untuk H→B saja.
+	var hb int
+	for _, in := range e.sc.callsCopy() {
+		if in.A == score.Text(h) && in.B == score.Text(b) {
+			hb++
+		}
+	}
+	if hb != 1 {
+		t.Errorf("cache rusak harus diabaikan: panggilan H→B = %d, ingin 1", hb)
 	}
 	if r := e.scores(t, p.ID)[pk(h, b)]; r.Issues != "[]" {
 		t.Errorf("hasil = %+v, ingin []", r)
@@ -1009,22 +1097,29 @@ func TestScoreSkipsDeletedClips(t *testing.T) {
 
 // TestScoreScanErrorRetries: pindaian yang gagal tidak menghilangkan sinyal
 // Wake: pindai ulang dijadwalkan sekitar scoreScanRetry lagi, tanpa memindai
-// di setiap tick.
+// di setiap tick. Kedua antrian (slot dan pasangan) dikosongkan.
 func TestScoreScanErrorRetries(t *testing.T) {
 	e := newScoreEnv(t)
+	e.sc.setRank(nil)
 	p := e.project(t, "Pindai")
 	h := e.readyClip(t, p.ID, store.SegmentHook, "Laptop panas?", true)
+	e.drain(t) // pindaian awal, baru satu segmen: belum ada kombinasi
 	b := e.readyClip(t, p.ID, store.SegmentBody, "Kipas Dingin menurunkan suhu sepuluh derajat.", true)
-	e.drain(t) // pindaian awal, belum ada output
-	e.output(t, p.ID, &h, &b, nil)
 
 	raw := e.rawDB(t)
 	if _, err := raw.Exec(`ALTER TABLE pair_scores RENAME TO pair_scores_x`); err != nil {
 		t.Fatal(err)
 	}
+	// Sisa antrian dari pindaian sebelumnya tidak boleh dikerjakan lagi
+	// setelah pindaian gagal.
+	e.w.rankJobs = []score.RankJob{{Key: "slot-lama", From: h.ID}}
+	e.w.scoreJobs = []score.Job{{Key: "pasangan-lama", From: h.ID, To: b.ID}}
 	e.w.wakeScore() // misalnya Render
 	if e.w.nextScore(e.ctx) {
 		t.Fatal("pindaian seharusnya gagal")
+	}
+	if len(e.w.rankJobs) != 0 || len(e.w.scoreJobs) != 0 {
+		t.Errorf("setelah pindaian gagal: antrian slot %d, pasangan %d; ingin keduanya kosong", len(e.w.rankJobs), len(e.w.scoreJobs))
 	}
 	if _, err := raw.Exec(`ALTER TABLE pair_scores_x RENAME TO pair_scores`); err != nil {
 		t.Fatal(err)
@@ -1041,14 +1136,17 @@ func TestScoreScanErrorRetries(t *testing.T) {
 			t.Fatal("nextScore sebelum jadwal pindai ulang harus false")
 		}
 	}
-	if !e.w.scoreScanAt.Equal(scanAt) || e.sc.count() != 0 {
-		t.Errorf("sebelum jadwal: scoreScanAt %v → %v, panggilan = %d; ingin tetap dan 0", scanAt, e.w.scoreScanAt, e.sc.count())
+	if !e.w.scoreScanAt.Equal(scanAt) || e.sc.count() != 0 || len(e.sc.rankCalls()) != 0 {
+		t.Errorf("sebelum jadwal: scoreScanAt %v → %v, panggilan = %d/%d; ingin tetap dan 0", scanAt, e.w.scoreScanAt, e.sc.count(), len(e.sc.rankCalls()))
 	}
 
-	// Setelah scoreScanRetry berlalu: dipindai ulang dan dinilai.
+	// Setelah scoreScanRetry berlalu: dipindai ulang, slot lalu pasangan.
 	e.w.scoreScanAt = e.w.scoreScanAt.Add(-scoreScanRetry)
-	if n := e.drain(t); n != 1 || e.sc.count() != 1 || len(e.scores(t, p.ID)) != 1 {
-		t.Errorf("setelah jadwal: pekerjaan = %d, panggilan = %d, baris = %d; ingin 1, 1, 1", n, e.sc.count(), len(e.scores(t, p.ID)))
+	if n := e.drain(t); n != 2 || e.sc.count() != 1 || len(e.sc.rankCalls()) != 1 || len(e.scores(t, p.ID)) != 1 {
+		t.Errorf("setelah jadwal: pekerjaan = %d, panggilan = %d/%d, baris = %d; ingin 2, 1/1, 1", n, e.sc.count(), len(e.sc.rankCalls()), len(e.scores(t, p.ID)))
+	}
+	if got := e.slots(t, p.ID); len(got) != 1 || got[h.ID].Result == "" {
+		t.Errorf("slot = %+v, ingin slot hook tersimpan", got)
 	}
 }
 
@@ -1125,19 +1223,38 @@ func TestIsPairTempError(t *testing.T) {
 	}
 }
 
-func TestDeferFailing(t *testing.T) {
+func TestPruneTempFails(t *testing.T) {
+	w := &Worker{tempFails: map[string]pairFail{"b": {n: 1}, "d": {}, "hilang": {n: 1}, "slot": {n: 2}}}
+	w.pruneTempFails(map[string]bool{"a": true, "b": true, "d": true, "slot": true})
+	if _, ok := w.tempFails["hilang"]; ok || len(w.tempFails) != 3 {
+		t.Errorf("tempFails = %v, ingin kunci yang tidak dipindai dibuang", w.tempFails)
+	}
+	if w.tempFails["slot"].n != 2 {
+		t.Errorf("hitungan slot = %d, ingin tetap 2", w.tempFails["slot"].n)
+	}
+}
+
+func TestDeferKeys(t *testing.T) {
 	// "d" belum dihitung (n 0) tetapi tetap dipindah ke belakang.
-	w := &Worker{tempFails: map[string]pairFail{"b": {n: 1}, "d": {}, "hilang": {n: 1}}}
+	fails := map[string]pairFail{"b": {n: 1}, "d": {}, "r2": {n: 1}, "hilang": {n: 1}}
 	jobs := []score.Job{{Key: "a"}, {Key: "b"}, {Key: "c"}, {Key: "d"}, {Key: "e"}, {Key: "b"}}
 	var got []string
-	for _, j := range w.deferFailing(jobs) {
+	for _, j := range deferKeys(jobs, func(j score.Job) string { return j.Key }, fails) {
 		got = append(got, j.Key)
 	}
 	if want := "a c e b d b"; strings.Join(got, " ") != want {
 		t.Errorf("urutan = %v, ingin %s", got, want)
 	}
-	if _, ok := w.tempFails["hilang"]; ok || len(w.tempFails) != 2 {
-		t.Errorf("tempFails = %v, ingin kunci yang tidak dipindai dibuang", w.tempFails)
+	ranks := []score.RankJob{{Key: "r1"}, {Key: "r2"}, {Key: "r3"}}
+	got = nil
+	for _, j := range deferKeys(ranks, func(j score.RankJob) string { return j.Key }, fails) {
+		got = append(got, j.Key)
+	}
+	if want := "r1 r3 r2"; strings.Join(got, " ") != want {
+		t.Errorf("urutan slot = %v, ingin %s", got, want)
+	}
+	if len(fails) != 4 {
+		t.Errorf("deferKeys tidak boleh menghapus tempFails: %v", fails)
 	}
 }
 
@@ -1349,5 +1466,331 @@ func TestScoreSlowPairsCappedTogether(t *testing.T) {
 		if r := rows[pk(h, b)]; r.Error != "AI terlalu lama menjawab pasangan ini (3 kali berturut-turut)." {
 			t.Errorf("H→%d = %+v, ingin dicatat gagal karena terlalu lama", b.ID, r)
 		}
+	}
+}
+
+// TestScoreProjectWithoutOutputs: proyek yang sudah disusun tetapi belum
+// dirender tetap dinilai. Semua pasangan kombinasi kartesian dan semua slot
+// tersimpan.
+func TestScoreProjectWithoutOutputs(t *testing.T) {
+	e := newScoreEnv(t)
+	e.sc.setRank(nil)
+	p := e.project(t, "Belum Dirender")
+	h1 := e.readyClip(t, p.ID, store.SegmentHook, "Rambut lepek seharian?", true)
+	h2 := e.readyClip(t, p.ID, store.SegmentHook, "Malas keramas tiap pagi?", true)
+	b := e.readyClip(t, p.ID, store.SegmentBody, "Sampo kering Segar menyerap minyak dalam semenit.", true)
+	c := e.readyClip(t, p.ID, store.SegmentCTA, "Beli Segar di keranjang kuning.", true)
+
+	if n := e.drain(t); n != 8 {
+		t.Errorf("pekerjaan = %d, ingin 8 (5 pasangan + 3 slot)", n)
+	}
+	rows := e.scores(t, p.ID)
+	for _, k := range []store.PairKey{pk(h1, b), pk(h2, b), pk(b, c), pk(h1, c), pk(h2, c)} {
+		if r, ok := rows[k]; !ok || r.Issues != "[]" {
+			t.Errorf("pasangan %v = %+v (ada %v), ingin dinilai", k, r, ok)
+		}
+	}
+	if len(rows) != 5 {
+		t.Errorf("baris pasangan = %d, ingin 5", len(rows))
+	}
+	slots := e.slots(t, p.ID)
+	if len(slots) != 3 {
+		t.Fatalf("slot = %+v, ingin 3 (H1, H2, B)", slots)
+	}
+	for _, id := range []int64{h1.ID, h2.ID, b.ID} {
+		entries, ok := score.DecodeRank(slots[id].Result)
+		if !ok || len(entries) != 1 || slots[id].Error != "" {
+			t.Errorf("slot %d = %+v, ingin satu kandidat terurut", id, slots[id])
+		}
+	}
+	for _, in := range e.sc.rankCalls() {
+		if len(in.Cands) != 1 || in.Before == "" || (in.Next != "body" && in.Next != "cta") {
+			t.Errorf("RankInput = %+v", in)
+		}
+	}
+}
+
+// TestScoreRankBeforePairs: semua slot dikerjakan sebelum pasangan.
+func TestScoreRankBeforePairs(t *testing.T) {
+	e := newScoreEnv(t)
+	e.sc.setRank(nil)
+	p := e.project(t, "Urutan Dulu")
+	h := e.readyClip(t, p.ID, store.SegmentHook, "Sering lupa jadwal?", true)
+	b1 := e.readyClip(t, p.ID, store.SegmentBody, "Aplikasi Ingat mengirim pengingat tepat waktu.", true)
+	b2 := e.readyClip(t, p.ID, store.SegmentBody, "Aplikasi Ingat gratis untuk pelajar.", true)
+
+	e.drain(t)
+	if got, want := strings.Join(e.sc.orderCopy(), " "), "slot pasangan pasangan"; got != want {
+		t.Errorf("urutan panggilan = %q, ingin %q", got, want)
+	}
+	calls := e.sc.rankCalls()
+	if len(calls) != 1 {
+		t.Fatalf("panggilan slot = %d, ingin 1", len(calls))
+	}
+	in := calls[0]
+	if in.Next != "body" || in.Before != score.RankBefore(score.Text(h)) || len(in.Cands) != 2 {
+		t.Errorf("RankInput = %+v", in)
+	}
+	texts := map[string]bool{score.RankOpening(score.Text(b1)): true, score.RankOpening(score.Text(b2)): true}
+	for _, c := range in.Cands {
+		if !texts[c] {
+			t.Errorf("kandidat %q bukan teks body", c)
+		}
+	}
+}
+
+// TestScoreRankUnknownIDDropped: id asing dan dobel di jawaban AI dibuang;
+// kandidat yang tidak disebut tersimpan sebagai tak_dinilai.
+func TestScoreRankUnknownIDDropped(t *testing.T) {
+	e := newScoreEnv(t)
+	e.sc.setRank(func(in ai.RankInput) ([]ai.RankItem, error) {
+		return []ai.RankItem{
+			{ID: "K9", Nilai: "kuat"},
+			{ID: "B1", Nilai: "kuat"},
+			{ID: "K1", Nilai: "cukup", Alasan: "nyambung"},
+			{ID: "k1", Nilai: "lemah"},
+		}, nil
+	})
+	p := e.project(t, "Id Asing")
+	h := e.readyClip(t, p.ID, store.SegmentHook, "Kucing susah makan?", true)
+	b1 := e.readyClip(t, p.ID, store.SegmentBody, "Makanan kucing Lahap beraroma ikan tuna.", true)
+	b2 := e.readyClip(t, p.ID, store.SegmentBody, "Makanan kucing Lahap tanpa pengawet.", true)
+
+	e.drain(t)
+	row := e.slots(t, p.ID)[h.ID]
+	entries, ok := score.DecodeRank(row.Result)
+	if !ok || row.Error != "" || len(entries) != 2 {
+		t.Fatalf("slot = %+v, ingin dua entri", row)
+	}
+	got := map[int64]string{}
+	for _, en := range entries {
+		got[en.ClipID] = en.Nilai
+	}
+	if len(got) != 2 || got[b1.ID] == "" || got[b2.ID] == "" {
+		t.Fatalf("entri = %+v, ingin hanya kandidat B1 dan B2", entries)
+	}
+	if entries[0].Nilai != "cukup" || entries[1].Nilai != "tak_dinilai" {
+		t.Errorf("nilai = %+v, ingin cukup lalu tak_dinilai (id asing dan dobel dibuang)", entries)
+	}
+}
+
+// TestScoreRankInputErrorStored: jawaban yang tidak bisa dipakai disimpan
+// sebagai slot gagal tanpa menjeda; pasangan tetap dinilai.
+func TestScoreRankInputErrorStored(t *testing.T) {
+	e := newScoreEnv(t)
+	e.sc.setRank(func(ai.RankInput) ([]ai.RankItem, error) {
+		return nil, fmt.Errorf("%w: tidak ada objek JSON", ai.ErrBadAnswer)
+	})
+	p := e.project(t, "Jawaban Rusak")
+	h := e.readyClip(t, p.ID, store.SegmentHook, "Sepatu cepat bau?", true)
+	b := e.readyClip(t, p.ID, store.SegmentBody, "Semprotan Wangi membunuh bakteri penyebab bau.", true)
+
+	if n := e.drain(t); n != 2 {
+		t.Errorf("pekerjaan = %d, ingin 2", n)
+	}
+	if msg := e.w.ScorePaused(); msg != "" {
+		t.Errorf("jawaban rusak tidak boleh menjeda: %q", msg)
+	}
+	row := e.slots(t, p.ID)[h.ID]
+	if row.Result != "" || !strings.HasPrefix(row.Error, "Jawaban AI tidak bisa dipakai: ") {
+		t.Errorf("slot = %+v, ingin gagal dengan pesan jawaban tidak bisa dipakai", row)
+	}
+	if r := e.scores(t, p.ID)[pk(h, b)]; r.Issues != "[]" {
+		t.Errorf("pasangan = %+v, ingin tetap dinilai", r)
+	}
+	// Slot gagal tidak diurutkan ulang sampai baris gagalnya dihapus.
+	e.w.wakeScore()
+	if n := e.drain(t); n != 0 || len(e.sc.rankCalls()) != 1 {
+		t.Errorf("setelah gagal: pekerjaan = %d, panggilan slot = %d; ingin 0 dan 1", n, len(e.sc.rankCalls()))
+	}
+}
+
+// TestScoreRank401ClearsQueues: salah konfigurasi saat mengurutkan slot
+// menjeda penilaian dan mengosongkan kedua antrian.
+func TestScoreRank401ClearsQueues(t *testing.T) {
+	e := newScoreEnv(t)
+	const secret = "sk-rahasia-jangan-tampil"
+	e.sc.setRank(func(ai.RankInput) ([]ai.RankItem, error) {
+		return nil, &ai.APIError{Status: 401, Message: secret}
+	})
+	p := e.project(t, "Kunci Salah")
+	e.readyClip(t, p.ID, store.SegmentHook, "Dompet sering hilang?", true)
+	e.readyClip(t, p.ID, store.SegmentBody, "Dompet Pintar berbunyi saat tertinggal.", true)
+	e.readyClip(t, p.ID, store.SegmentBody, "Dompet Pintar terhubung ke ponsel.", true)
+
+	if e.w.nextScore(e.ctx) {
+		t.Fatal("401 harus menjeda")
+	}
+	msg := e.w.ScorePaused()
+	if !strings.Contains(msg, "RANGKAI_AI_API_KEY") || strings.Contains(msg, secret) {
+		t.Errorf("ScorePaused = %q", msg)
+	}
+	if len(e.w.rankJobs) != 0 || len(e.w.scoreJobs) != 0 || !e.w.scoreDirty.Load() {
+		t.Errorf("antrian slot %d, pasangan %d, scoreDirty %v; ingin 0, 0, true", len(e.w.rankJobs), len(e.w.scoreJobs), e.w.scoreDirty.Load())
+	}
+	if e.sc.count() != 0 || len(e.slots(t, p.ID)) != 0 || len(e.w.tempFails) != 0 {
+		t.Errorf("panggilan pasangan = %d, slot tersimpan = %d, tempFails = %v; ingin 0, 0, kosong",
+			e.sc.count(), len(e.slots(t, p.ID)), e.w.tempFails)
+	}
+}
+
+// TestScoreRankTempFailsWithPairsQueued: slot yang selalu terlalu lama
+// dijawab tidak menahan pasangan, dan hitungannya tidak hilang saat pasangan
+// dikerjakan di antaranya: setelah maxPairTempFails kali slot dicatat gagal
+// dengan subjek "urutan lanjutan klip ini".
+func TestScoreRankTempFailsWithPairsQueued(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"HTTP 504", &ai.APIError{Status: 504}, "Layanan AI gagal 3 kali berturut-turut untuk urutan lanjutan klip ini: layanan AI menjawab HTTP 504"},
+		{"batas waktu", errHTTPTimeout, "AI terlalu lama menjawab urutan lanjutan klip ini (3 kali berturut-turut)."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newScoreEnv(t)
+			e.sc.setRank(func(ai.RankInput) ([]ai.RankItem, error) { return nil, tc.err })
+			p := e.project(t, "Slot Macet")
+			h := e.readyClip(t, p.ID, store.SegmentHook, "Kulit kering saat musim hujan?", true)
+			b1 := e.readyClip(t, p.ID, store.SegmentBody, "Losion Lembap menahan air seharian.", true)
+			b2 := e.readyClip(t, p.ID, store.SegmentBody, "Losion Lembap tidak lengket.", true)
+
+			pauses := e.drainWithPauses(t)
+			if pauses != maxPairTempFails-1 {
+				t.Errorf("jeda = %d, ingin %d", pauses, maxPairTempFails-1)
+			}
+			if got := len(e.sc.rankCalls()); got != maxPairTempFails {
+				t.Errorf("panggilan slot = %d, ingin %d", got, maxPairTempFails)
+			}
+			order := e.sc.orderCopy()
+			if len(order) < 2 || order[0] != "slot" || order[1] != "pasangan" {
+				t.Errorf("urutan panggilan = %v, ingin pasangan dikerjakan setelah slot pertama gagal", order)
+			}
+			rows := e.scores(t, p.ID)
+			for _, b := range []store.Clip{b1, b2} {
+				if r := rows[pk(h, b)]; r.Issues != "[]" || r.Error != "" {
+					t.Errorf("H→%d = %+v, ingin berhasil", b.ID, r)
+				}
+			}
+			row := e.slots(t, p.ID)[h.ID]
+			if row.Result != "" || row.Error != tc.want {
+				t.Errorf("slot = %+v, ingin gagal dengan pesan %q", row, tc.want)
+			}
+			if len(e.w.tempFails) != 0 {
+				t.Errorf("tempFails = %v, ingin kosong setelah tersimpan", e.w.tempFails)
+			}
+			if msg := e.w.ScorePaused(); msg != "" {
+				t.Errorf("setelah dicatat gagal tidak boleh dijeda: %q", msg)
+			}
+		})
+	}
+}
+
+// TestScoreRankRescanAfterEdit: edit transkrip saat antrian pasangan belum
+// habis membuat slot terkait diurutkan ulang lebih dulu.
+func TestScoreRankRescanAfterEdit(t *testing.T) {
+	e := newScoreEnv(t)
+	e.sc.setRank(nil)
+	p := e.project(t, "Edit Slot")
+	e.readyClip(t, p.ID, store.SegmentHook, "Air galon cepat habis?", true)
+	b1 := e.readyClip(t, p.ID, store.SegmentBody, "Filter Jernih menyaring air keran.", true)
+	e.readyClip(t, p.ID, store.SegmentBody, "Filter Jernih dipasang lima menit.", true)
+
+	if !e.w.nextScore(e.ctx) || len(e.sc.rankCalls()) != 1 || len(e.w.scoreJobs) != 2 {
+		t.Fatalf("setelah job pertama: panggilan slot = %d, antrian pasangan = %d; ingin 1 dan 2", len(e.sc.rankCalls()), len(e.w.scoreJobs))
+	}
+	const edited = "Filter Jernih bikin air keran siap minum."
+	if _, err := e.st.EditTranscript(e.ctx, b1.ID, []string{edited}); err != nil {
+		t.Fatal(err)
+	}
+	e.w.Wake()
+	if !e.w.nextScore(e.ctx) {
+		t.Fatal("slot yang teksnya berubah harus diurutkan")
+	}
+	calls := e.sc.rankCalls()
+	if len(calls) != 2 || e.sc.count() != 0 {
+		t.Fatalf("setelah edit: panggilan slot = %d, pasangan = %d; ingin 2 dan 0 (slot dulu)", len(calls), e.sc.count())
+	}
+	if !slices.Contains(calls[1].Cands, score.RankOpening(edited)) {
+		t.Errorf("kandidat setelah edit = %q, ingin memuat %q", calls[1].Cands, edited)
+	}
+	if n := e.drain(t); n != 2 || e.sc.count() != 2 || len(e.sc.rankCalls()) != 2 {
+		t.Errorf("sisa: pekerjaan = %d, panggilan = %d/%d; ingin 2, 2/2", n, e.sc.count(), len(e.sc.rankCalls()))
+	}
+}
+
+// TestScoreRankSkipsDeletedClips: slot yang kandidatnya dihapus setelah
+// dipindai dilewati tanpa memanggil AI.
+func TestScoreRankSkipsDeletedClips(t *testing.T) {
+	e := newScoreEnv(t)
+	e.sc.setRank(nil)
+	p := e.project(t, "Hapus Kandidat")
+	e.readyClip(t, p.ID, store.SegmentHook, "Tidur mendengkur?", true)
+	b1 := e.readyClip(t, p.ID, store.SegmentBody, "Bantal Senyap menjaga posisi leher.", true)
+	e.readyClip(t, p.ID, store.SegmentBody, "Bantal Senyap bisa dicuci.", true)
+
+	ranks, pairs, err := e.w.scanAI(e.ctx)
+	if err != nil || len(ranks) != 1 || len(pairs) != 2 {
+		t.Fatalf("scanAI = %d slot, %d pasangan, %v", len(ranks), len(pairs), err)
+	}
+	if err := e.st.DeleteClip(e.ctx, b1.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.w.rankOne(e.ctx, ranks[0])
+	if len(e.sc.rankCalls()) != 0 || len(e.slots(t, p.ID)) != 0 {
+		t.Errorf("panggilan slot = %d, slot tersimpan = %+v; ingin 0", len(e.sc.rankCalls()), e.slots(t, p.ID))
+	}
+}
+
+// TestScoreOnlyArrangedProjects: proyek yang belum disusun dan belum punya
+// output tidak memicu panggilan AI sama sekali, juga setelah pindai ulang
+// berkala. Setelah SetArranged lalu Wake, slot dan pasangannya dinilai.
+// Proyek lama yang sudah punya output tetap dinilai walau belum disusun.
+func TestScoreOnlyArrangedProjects(t *testing.T) {
+	e := newScoreEnv(t)
+	e.sc.setRank(nil)
+	p := e.unarrangedProject(t, "Belum Disusun")
+	h := e.readyClip(t, p.ID, store.SegmentHook, "Kulit kusam tiap pagi?", true)
+	b := e.readyClip(t, p.ID, store.SegmentBody, "Serum Cerah meratakan warna kulit.", true)
+
+	if n := e.drain(t); n != 0 {
+		t.Errorf("pekerjaan sebelum disusun = %d, ingin 0", n)
+	}
+	e.w.scoreScanAt = time.Now().Add(-scoreRescan)
+	if n := e.drain(t); n != 0 {
+		t.Errorf("pekerjaan setelah pindai ulang berkala = %d, ingin 0", n)
+	}
+	if got := e.sc.orderCopy(); len(got) != 0 {
+		t.Fatalf("panggilan AI sebelum disusun = %v, ingin tidak ada", got)
+	}
+
+	if err := e.st.SetArranged(e.ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.w.Wake()
+	if n := e.drain(t); n != 2 {
+		t.Errorf("pekerjaan setelah disusun = %d, ingin 2 (1 slot + 1 pasangan)", n)
+	}
+	if got, want := strings.Join(e.sc.orderCopy(), " "), "slot pasangan"; got != want {
+		t.Errorf("urutan panggilan = %q, ingin %q", got, want)
+	}
+	if _, ok := e.scores(t, p.ID)[pk(h, b)]; !ok {
+		t.Error("pasangan H→B belum tersimpan setelah disusun")
+	}
+	if _, ok := e.slots(t, p.ID)[h.ID]; !ok {
+		t.Error("slot H belum tersimpan setelah disusun")
+	}
+
+	// Proyek lama: belum disusun, tetapi sudah pernah dirender.
+	q := e.unarrangedProject(t, "Sudah Dirender")
+	qh := e.readyClip(t, q.ID, store.SegmentHook, "Dapur berminyak terus?", true)
+	qc := e.readyClip(t, q.ID, store.SegmentCTA, "Pesan Kilap sekarang juga.", true)
+	e.output(t, q.ID, &qh, nil, &qc)
+	e.w.Wake()
+	if n := e.drain(t); n != 2 {
+		t.Errorf("pekerjaan proyek lama = %d, ingin 2 (1 slot + 1 pasangan)", n)
+	}
+	if _, ok := e.scores(t, q.ID)[pk(qh, qc)]; !ok {
+		t.Error("pasangan proyek lama dengan output belum dinilai")
 	}
 }
