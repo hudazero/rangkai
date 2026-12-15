@@ -81,7 +81,7 @@ type renderResult struct {
 
 func (e *testEnv) render(t *testing.T, projectID int64) renderResult {
 	t.Helper()
-	rec := e.json(t, http.MethodPost, "/api/projects/"+itoa(projectID)+"/render", "")
+	rec := e.json(t, http.MethodPost, "/api/projects/"+itoa(projectID)+"/render", e.allBody(t, projectID, false))
 	wantStatus(t, rec, http.StatusAccepted)
 	var res renderResult
 	decode(t, rec, &res)
@@ -513,7 +513,7 @@ func TestAIPendingSelected(t *testing.T) {
 	}
 
 	var all renderFull
-	decode(t, e.renderBody(t, p.ID, "", http.StatusAccepted), &all)
+	decode(t, e.renderBody(t, p.ID, e.allBody(t, p.ID, false), http.StatusAccepted), &all)
 	if all.Total != 4 || all.AIPending != 12 || all.AIPendingTotal != 12 {
 		t.Fatalf("render semua: %+v, ingin total 4 dan ai_pending = ai_pending_total = 12", all)
 	}
@@ -778,5 +778,67 @@ func TestRenderArrangesAndKeepsOrder(t *testing.T) {
 	}
 	if want := []string{"H2-B2", "H1-B1", "H2-B1", "H1-B2"}; !slices.Equal(claimed, want) {
 		t.Fatalf("urutan antrian %v, ingin %v", claimed, want)
+	}
+}
+
+func TestComboTimeline(t *testing.T) {
+	h, b, c := readyClip(1, store.SegmentHook, "H1"), readyClip(2, store.SegmentBody, "B1"), readyClip(3, store.SegmentCTA, "C1")
+	h.DurationSec, b.DurationSec, c.DurationSec = 1.5, 2.25, 3
+	clips := []store.Clip{h, b, c}
+
+	// Tanpa Summary: segments terisi, cuts tanpa nilai.
+	rows, _ := comboView(clips, nil, nil)
+	if len(rows) != 1 {
+		t.Fatalf("baris: %+v", rows)
+	}
+	r := rows[0]
+	wantSegs := []segmentJSON{
+		{ClipID: 1, Label: "H1", Segment: store.SegmentHook, Start: 0, Duration: 1.5},
+		{ClipID: 2, Label: "B1", Segment: store.SegmentBody, Start: 1.5, Duration: 2.25},
+		{ClipID: 3, Label: "C1", Segment: store.SegmentCTA, Start: 3.75, Duration: 3},
+	}
+	if !slices.Equal(r.Segments, wantSegs) || len(r.Cuts) != 2 || r.Cuts[0].At != 1.5 || r.Cuts[1].At != 3.75 ||
+		r.Cuts[0].Nilai != nil || r.Cuts[1].Alasan != nil {
+		t.Fatalf("timeline: %+v / %+v", r.Segments, r.Cuts)
+	}
+
+	// Slot H1 sudah diurutkan: sambungan pertama membawa nilainya, yang
+	// kedua (slot B1 pending) tetap null.
+	sum := &score.Summary{
+		Combos: map[string]score.OutputAI{},
+		Slots: []score.SlotView{
+			{ClipID: 1, State: score.StateRanked, Items: []score.SlotItem{
+				{RankEntry: score.RankEntry{ClipID: 2, Nilai: score.NilaiKuat, Alasan: "Langsung menjawab."}, Label: "B1"},
+			}},
+			{ClipID: 2, State: score.StatePending},
+		},
+	}
+	rows, _ = comboView(clips, nil, sum)
+	cuts := rows[0].Cuts
+	if cuts[0].Nilai == nil || *cuts[0].Nilai != score.NilaiKuat || *cuts[0].Alasan != "Langsung menjawab." || cuts[1].Nilai != nil {
+		t.Fatalf("cuts: %+v", cuts)
+	}
+
+	// Ada klip yang belum siap: segments dan cuts null.
+	b.Status = store.ClipProcessing
+	rows, _ = comboView([]store.Clip{h, b, c}, nil, nil)
+	raw, _ := json.Marshal(rows[0])
+	if !strings.Contains(string(raw), `"segments":null`) || !strings.Contains(string(raw), `"cuts":null`) {
+		t.Fatalf("klip belum siap: %s", raw)
+	}
+}
+
+func TestAIProgressHelper(t *testing.T) {
+	if aiProgress(nil) != nil {
+		t.Fatal("aiProgress(nil) harus nil")
+	}
+	sum := &score.Summary{
+		Pairs: map[string]score.PairView{
+			"1-2": {State: score.StateGood}, "2-3": {State: score.StatePending}, "1-3": {State: score.StateFailed},
+		},
+		Slots: []score.SlotView{{State: score.StateRanked}, {State: score.StatePending}},
+	}
+	if got := aiProgress(sum); got == nil || *got != (aiProgressJSON{Done: 3, Total: 5}) {
+		t.Fatalf("aiProgress = %+v, ingin 3/5", got)
 	}
 }

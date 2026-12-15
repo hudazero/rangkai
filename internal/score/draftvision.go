@@ -3,7 +3,9 @@ package score
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 
 	"rangkai/internal/ai"
@@ -144,27 +146,82 @@ func (r *DraftRank) applyVisualReview(failure string) {
 		}
 		r.Warnings = append(r.Warnings, failure)
 	}
-	if checked == 0 || r.Score == nil {
+	if checked == 0 {
 		return
 	}
 	prior, hasPrior := r.Aspects["visual"]
 	if checked < r.JoinCount && !hasPrior {
 		return
 	}
+	if r.Aspects == nil {
+		r.Aspects = map[string]int{}
+	}
+	r.coverage = max(r.coverage, 0.35*float64(checked)/float64(r.JoinCount))
 	r.Aspects["visual"] = (sum + (r.JoinCount-checked)*prior + r.JoinCount/2) / r.JoinCount
 	r.VisualUpdated = true
 	r.calculateScore()
 }
 
-func ReviewDraftJoins(ctx context.Context, reviewer JoinReviewer, tools media.Tools, drafts []store.Draft, ranks []DraftRank, fps int, path func(int64) string) {
-	pairs, targets := planJoins(drafts, ranks, path)
+func resolveJoin(pair media.JoinPair, paths map[string]string) media.JoinPair {
+	for i := range pair {
+		pair[i].Path = paths[pair[i].Path]
+		pair[i].Inset.Path = paths[pair[i].Inset.Path]
+	}
+	return pair
+}
+
+func (j DraftJudge) ReviewJoins(ctx context.Context, tools media.Tools, drafts []store.Draft, clips []store.Clip, ranks []DraftRank, path func(int64) string) {
+	revisions := make(map[int64]int64, len(clips))
+	for _, c := range clips {
+		revisions[c.ID] = c.MediaRevision
+	}
+	paths := map[string]string{}
+	pairs, targets := planJoins(drafts, ranks, func(id int64) string {
+		source := fmt.Sprintf("%d@%d", id, revisions[id])
+		paths[source] = path(id)
+		return source
+	})
+	apply := func(pair media.JoinPair, v ai.JoinVerdict) {
+		for _, t := range targets[pair] {
+			r := &ranks[t.rank]
+			r.Joins = append(r.Joins, DraftJoin{After: t.after, Score: v.Score, Reason: rankReason(v.Reason)})
+		}
+	}
+	keys := make(map[media.JoinPair]string, len(pairs))
+	var pending []media.JoinPair
+	for _, pair := range pairs {
+		key, err := draftKey(ai.JoinVersion(j.Version), []any{j.FPS, pair})
+		if err == nil {
+			keys[pair] = key
+			if raw, ok := j.Cache.Get(ctx, key); ok {
+				var v ai.JoinVerdict
+				if json.Unmarshal([]byte(raw), &v) == nil && v.Valid() {
+					if j.Ranker != nil {
+						j.Cache.Put(ctx, key, raw)
+					}
+					apply(pair, v)
+					continue
+				}
+			}
+		}
+		pending = append(pending, pair)
+	}
 	failure := ""
-	for group := range slices.Chunk(pairs, media.JoinSheetRows) {
+	reviewer, ok := j.Ranker.(JoinReviewer)
+	if !ok && len(pending) > 0 {
+		failure = "Sebagian gambar sambungan belum berhasil dinilai"
+		pending = nil
+	}
+	for group := range slices.Chunk(pending, media.JoinSheetRows) {
 		if ctx.Err() != nil {
 			failure = "Waktu pemeriksaan gambar habis"
 			break
 		}
-		sheet, err := tools.JoinSheet(ctx, group, fps)
+		sources := make([]media.JoinPair, len(group))
+		for i, pair := range group {
+			sources[i] = resolveJoin(pair, paths)
+		}
+		sheet, err := tools.JoinSheet(ctx, sources, j.FPS)
 		if err != nil {
 			failure = "Sebagian gambar sambungan gagal dibaca"
 			continue
@@ -182,14 +239,14 @@ func ReviewDraftJoins(ctx context.Context, reviewer JoinReviewer, tools media.To
 			break
 		}
 		for i, v := range verdicts {
-			for _, t := range targets[group[i]] {
-				r := &ranks[t.rank]
-				r.Joins = append(r.Joins, DraftJoin{After: t.after, Score: v.Score, Reason: rankReason(v.Reason)})
+			apply(group[i], v)
+			if raw, err := json.Marshal(v); err == nil && keys[group[i]] != "" {
+				j.Cache.Put(ctx, keys[group[i]], string(raw))
 			}
 		}
 	}
 	for i := range ranks {
 		ranks[i].applyVisualReview(failure)
 	}
-	slices.SortStableFunc(ranks, func(a, b DraftRank) int { return descNil(a.Score, b.Score) })
+	sortDraftRanks(ranks)
 }

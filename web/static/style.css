@@ -354,10 +354,14 @@ button.link {
 .pv-seq strong { color: var(--text); }
 .pv-head .button { margin-left: auto; }
 .pv-stage { position: relative; justify-self: center; width: 100%; }
-.pv-video { display: block; width: 100%; max-height: 360px; background: #000; border-radius: 6px; cursor: pointer; }
+.pv-stage .tl-stage { cursor: pointer; }
 .pv-status {
   position: absolute;
-  inset: auto .5rem .5rem;
+  inset: auto auto .5rem 50%;
+  z-index: 5;
+  width: max-content;
+  max-width: calc(100% - 1rem);
+  transform: translateX(-50%);
   margin: 0;
   padding: .3rem .6rem;
   border-radius: 6px;
@@ -365,7 +369,11 @@ button.link {
   color: #fff;
   font-size: .85rem;
 }
-.pv-status.error { color: var(--on-danger); background: var(--danger); }
+.pv-status:is([data-kind=""], :not([data-kind])) { display: none; }
+.pv-status[data-kind="empty"] { position: static; transform: none; margin-inline: auto; }
+.pv-status[data-kind="error"] { color: var(--on-danger); background: var(--danger); }
+.pv-status[data-kind="loading"] { animation: pv-muncul .01s .25s backwards; }
+@keyframes pv-muncul { from { visibility: hidden; } }
 
 /* Timeline: blok segmen selebar durasinya, titik sambungan, playhead. */
 .pv-timeline { position: relative; padding-top: .55rem; touch-action: none; cursor: pointer; user-select: none; }
@@ -434,6 +442,7 @@ button.link {
 .pv-cutinfo { margin: 0; overflow-wrap: anywhere; }
 .pv-marker {
   position: absolute;
+  z-index: 5;
   width: 1.2rem;
   height: 1.2rem;
   border: 2px solid white;
@@ -771,15 +780,15 @@ details.langkah summary::-webkit-details-marker { display: none; }
   z-index: 4;
   color: #fff;
   text-align: center;
-  font: 700 5.6cqmin/1.15 Arial, sans-serif;
+  font: 700 5.82cqmin/1.117 Arial, sans-serif;
   text-wrap: balance;
   overflow-wrap: anywhere;
-  -webkit-text-stroke: .8cqmin #000;
+  -webkit-text-stroke: .92cqmin #000;
   paint-order: stroke fill;
 }
 .tl-title {
   inset: 8% 8% auto;
-  font-size: 7cqmin;
+  font-size: 7.16cqmin;
 }
 .tl-title:empty { display: none; }
 .tl-title[data-position="center"] { top: 50%; transform: translateY(-50%); }
@@ -791,12 +800,13 @@ details.langkah summary::-webkit-details-marker { display: none; }
   padding: 1.2cqmin;
   background: #181818;
   color: #ffda63;
-  font-size: 5.8cqmin;
+  font-size: 5.9cqmin;
   -webkit-text-stroke: 0;
 }
 .tl-title[data-style="cta"] { background: #204bc5; color: #fff; }
 .tl-caption {
   inset: auto 8% var(--tl-caption-bottom);
+  white-space: pre-line;
 }
 .tl-player output { font-variant-numeric: tabular-nums; }
 .timeline input[type=range] { accent-color: var(--accent); padding-inline: 0; }

@@ -4,7 +4,7 @@
 // textContent (fungsi h), jadi aman dari HTML injection. Ini penting juga
 // untuk alasan AI, karena isinya kutipan transkrip.
 
-import { draftPanel } from './timeline.js';
+import { draftPanel, timelinePlayer } from './timeline.js';
 
 const app = document.getElementById('app');
 const toastEl = document.getElementById('toast');
@@ -279,15 +279,15 @@ function clamp(v, lo, hi) {
   return Math.min(hi, Math.max(lo, v));
 }
 
-// normSegs merapikan segmen dari server: durasi tidak negatif, dan start
-// dihitung kumulatif bila tidak ada.
-function normSegs(segs) {
+// normSegs membulatkan durasi segmen ke frame proyek dan menghitung start
+// secara kumulatif, sama dengan susunan yang diputar.
+function normSegs(segs, fps) {
   let at = 0;
   return (segs || []).map((s) => {
-    const duration = Math.max(0, Number(s.duration) || 0);
-    const start = Number.isFinite(s.start) ? s.start : at;
-    at = start + duration;
-    return { ...s, start, duration };
+    const frames = Math.max(1, Math.round((Number(s.duration) || 0) * fps));
+    const start = at / fps;
+    at += frames;
+    return { ...s, start, duration: frames / fps, frames };
   });
 }
 
@@ -379,7 +379,7 @@ function frameStep(t, fps, dir) {
   return (frame + 0.5) / f;
 }
 
-// hashStr: FNV-1a 32 bit, untuk parameter cache-buster URL pratinjau.
+// hashStr: FNV-1a 32 bit, untuk tanda tangan segmen kombinasi.
 function hashStr(s) {
   let x = 0x811c9dc5;
   for (let i = 0; i < s.length; i++) {
@@ -1243,8 +1243,8 @@ function projectPage(id, seq) {
   // memanggil sync(), yang menyentuh video hanya bila segmen kombinasi yang
   // diputar berubah (mis. klip dinormalisasi ulang). Jadi posisi dan status
   // putar tidak pernah di-reset oleh polling.
-  // Pratinjau dirakit server tanpa encode (concat -c copy), sama dengan
-  // hasil render kecuali subtitle, yang tampil sebagai track WebVTT.
+  // Klip ternormalisasi diputar berurutan oleh timelinePlayer, tanpa
+  // merakit file di server. Susunannya sama dengan hasil render.
   function makePlayer() {
     let key = null; // combo key yang sedang dimuat; null = tertutup
     let combo = null; // baris ai_combos terakhir untuk key
@@ -1254,55 +1254,23 @@ function projectPage(id, seq) {
     let srcSig = null; // tanda segmen video yang sedang dimuat
     let blockSig = null;
     let cutSig = null;
-    let trackSig = null;
     let reviewSig = null;
-    let pending = null; // { t, play }: diterapkan saat metadata video siap
-    let stopAt = null; // "Putar sambungan": jeda di waktu ini
-    let raf = 0;
     let activeSeg = -2;
     let activeCut = -2;
     let scrub = null; // { id, play } selama strip diseret
-    let subsOn = true;
 
-    const video = h('video', {
-      class: 'pv-video', playsinline: true, preload: 'auto',
-      onclick: () => togglePlay(),
-      onloadedmetadata: () => {
-        if (pending) {
-          video.currentTime = clamp(pending.t, 0, Math.max(0, video.duration - 0.05));
-          if (pending.play) video.play().catch(() => {});
-          pending = null;
-        }
-        tick();
-      },
-      onloadeddata: () => setStatus(''),
-      onerror: () => showError(),
-      onplay: () => {
+    const virtual = timelinePlayer(h, id, () => drafts.pause(), {
+      height: PV_MAX_H,
+      onUpdate: () => {
         drawPlayBtn();
-        startLoop();
-      },
-      onpause: () => {
-        stopAt = null;
-        drawPlayBtn();
-        stopLoop();
         tick();
-      },
-      onended: () => {
-        drawPlayBtn();
-        stopLoop();
-        tick();
-      },
-      onseeked: () => tick(),
-      ontimeupdate: () => {
-        // Cadangan bila requestAnimationFrame tertahan (tab di latar):
-        // "Putar sambungan" tetap berhenti di dekat stopAt.
-        if (stopAt != null && video.currentTime >= stopAt) video.pause();
-        if (!raf) tick();
       },
     });
-    const status = h('p', { class: 'pv-status', role: 'status', hidden: true });
     const marker = h('span', { class: 'pv-marker', hidden: true, 'aria-hidden': true });
-    const stage = h('div', { class: 'pv-stage' }, video, marker, status);
+    virtual.stage.append(marker);
+    virtual.stage.onclick = () => togglePlay();
+    virtual.status.classList.add('pv-status');
+    const stage = h('div', { class: 'pv-stage' }, virtual.stage, virtual.status);
 
     const seq = h('span', { class: 'pv-seq' });
     const closeBtn = h('button', { type: 'button', class: 'button small', onclick: () => close() }, 'Tutup');
@@ -1318,8 +1286,8 @@ function projectPage(id, seq) {
         e.preventDefault();
         el.focus({ preventScroll: true });
         timeline.setPointerCapture(e.pointerId);
-        scrub = { id: e.pointerId, play: !video.paused && !video.ended };
-        if (scrub.play) video.pause();
+        scrub = { id: e.pointerId, play: virtual.playing() };
+        if (scrub.play) virtual.pause();
         scrubTo(e);
       },
       onpointermove: (e) => {
@@ -1348,10 +1316,7 @@ function projectPage(id, seq) {
 
     const subsToggle = h('input', {
       type: 'checkbox', checked: true,
-      onchange: () => {
-        subsOn = subsToggle.checked;
-        for (const t of video.querySelectorAll('track')) t.track.mode = subsOn ? 'showing' : 'hidden';
-      },
+      onchange: () => virtual.showSubtitles(subsToggle.checked),
     });
     const subsBoxEl = h('div', { class: 'pv-subs', hidden: true },
       h('label', { class: 'check' }, subsToggle, 'Subtitle'),
@@ -1392,9 +1357,7 @@ function projectPage(id, seq) {
         const c = (data?.ai_combos || []).find((x) => x.key === k);
         if (!c) return;
         drafts.pause();
-        const first = el.hidden;
         el.hidden = false;
-        if (first) sizeStage();
         load(c, 0, true);
         drawTop();
         el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1402,64 +1365,23 @@ function projectPage(id, seq) {
       },
       sync,
       close,
-      dispose: stopMedia,
+      dispose: virtual.dispose,
     };
 
-    // now: posisi yang sedang ditampilkan (termasuk posisi yang menunggu
-    // metadata video).
     function now() {
-      return pending ? pending.t : video.currentTime || 0;
+      return virtual.time();
     }
 
     function fps() {
       return data?.project?.fps || 30;
     }
 
-    // sizeStage: tinggi maksimal PV_MAX_H dengan rasio proyek.
-    function sizeStage() {
-      const p = data?.project;
-      if (!p?.width || !p?.height) return;
-      stage.style.width = `min(100%, ${Math.round((PV_MAX_H * p.width) / p.height)}px)`;
-      video.style.aspectRatio = `${p.width} / ${p.height}`;
+    function toFrame(t) {
+      return Math.floor(t * fps() + 0.001);
     }
 
-    function setStatus(text, error) {
-      status.textContent = text;
-      status.hidden = !text;
-      status.classList.toggle('error', Boolean(error));
-    }
-
-    // showError mengambil pesan error server (mis. 404 kombinasi tidak
-    // berlaku, 409 klip belum siap), karena elemen video tidak membawa isi
-    // response. URL pratinjau tidak diminta ulang: bila rakitan gagal,
-    // permintaan kedua akan menjalankan ffmpeg lagi. Endpoint preview.vtt
-    // memvalidasi proyek dan kombinasi dengan cara yang sama tanpa merakit
-    // video; bila ia lolos, kegagalannya ada di rakitan atau pemutaran.
-    async function showError() {
-      const src = video.getAttribute('src');
-      if (!src) return;
-      let msg = 'Pratinjau gagal dimuat atau tidak bisa diputar di browser ini. Coba lagi sebentar.';
-      try {
-        const res = await fetch(src.replace('/preview?', '/preview.vtt?'), { cache: 'no-store' });
-        if (!res.ok) {
-          const d = await res.json().catch(() => ({}));
-          msg = d.error || `Pratinjau gagal dimuat (${res.status}).`;
-        }
-      } catch {
-        msg = 'Tidak bisa terhubung ke server.';
-      }
-      if (video.getAttribute('src') === src) setStatus(msg, true);
-    }
-
-    function stopMedia() {
-      stopLoop();
-      pending = null;
-      stopAt = null;
-      video.pause();
-      if (video.hasAttribute('src')) {
-        video.removeAttribute('src');
-        video.load(); // hentikan unduhan
-      }
+    function stopMedia(message) {
+      virtual.clear(message);
       srcSig = null;
     }
 
@@ -1477,28 +1399,34 @@ function projectPage(id, seq) {
     function load(c, t, play) {
       key = c.key;
       combo = c;
-      segs = normSegs(c.segments);
+      segs = normSegs(c.segments, fps());
       cuts = cutTimes(segs);
       total = segsTotal(segs);
-      if (!c.segments?.length) {
-        stopMedia();
-        setStatus('Klip belum selesai diproses.', false);
+      const sig = sourceSig(c);
+      if (!sig) {
+        stopMedia('Klip belum selesai diproses.');
+      } else if (sig !== srcSig) {
+        srcSig = sig;
+        const clips = new Map(data.clips.map((x) => [x.id, x]));
+        virtual.set(segs.map((s) => ({
+          clip_id: s.clip_id,
+          media_revision: s.media_revision || 0,
+          source_gain_db: clips.get(s.clip_id)?.edit_gain_db || 0,
+          in_frame: 0,
+          out_frame: s.frames,
+          volume: 1,
+        })), data.project, clips, toFrame(t), play);
+      } else if (play) {
+        virtual.run(toFrame(t));
       } else {
-        const sig = playSig(c);
-        if (sig !== srcSig) {
-          stopLoop();
-          stopAt = null;
-          srcSig = sig;
-          pending = { t, play };
-          setStatus('Menyiapkan pratinjau…');
-          video.src = `/api/projects/${id}/preview?combo=${encodeURIComponent(c.key)}&v=${sig}`;
-        } else {
-          seek(t);
-          if (play) video.play().catch(() => {});
-        }
+        seek(t);
       }
       drawStatic();
-      tick();
+      drawPlayBtn();
+    }
+
+    function sourceSig(c) {
+      return c.segments?.length ? playSig(c) : null;
     }
 
     // sync dipanggil setiap draw: memperbarui isi tanpa mengganggu video.
@@ -1511,11 +1439,9 @@ function projectPage(id, seq) {
         return;
       }
       combo = c;
-      if (playSig(c) !== srcSig) {
+      if (sourceSig(c) !== srcSig) {
         // Klip dinormalisasi ulang atau baru siap: muat ulang, pertahankan posisi.
-        const ns = normSegs(c.segments);
-        const playing = (!video.paused && !video.ended) || Boolean(pending?.play);
-        load(c, mapTime(segs, ns, now()), playing);
+        load(c, mapTime(segs, normSegs(c.segments, fps()), now()), virtual.playing());
         return;
       }
       drawStatic();
@@ -1531,11 +1457,12 @@ function projectPage(id, seq) {
       selBox.disabled = rendering || !combo.segments?.length;
       el.setAttribute('aria-label', `Pratinjau kombinasi ${combo.label}`);
       const ready = srcSig != null;
+      virtual.stage.hidden = !ready;
       for (const b of [playBtn, prevCutBtn, nextCutBtn, playCutBtn]) b.disabled = !ready;
       playCutBtn.disabled = !ready || cuts.length === 0;
       drawBlocks();
       drawCuts();
-      drawTrack();
+      drawSubs();
       drawReviews();
       activeSeg = -2; // gambar ulang sorotan, label, dan info sambungan
       activeCut = -2;
@@ -1590,27 +1517,10 @@ function projectPage(id, seq) {
       return `Menurut AI: ${v.alasan || NILAI[v.nilai] || v.nilai}`;
     }
 
-    // drawTrack memasang subtitle pratinjau (WebVTT dari transkrip yang
-    // sudah diedit) bila ada klip dengan transkrip. Track diganti hanya bila
-    // transkrip atau segmennya berubah.
-    function drawTrack() {
-      const clips = segs.map((s) => data.clips.find((c) => c.id === s.clip_id));
-      const has = srcSig != null && data.stt_enabled
-        && clips.some((c) => c?.transcript_status === 'done' && c.transcript_segments?.length);
-      const sig = has
-        ? hashStr(JSON.stringify([srcSig, clips.map((c) => (c?.transcript_status === 'done' ? c.transcript_segments : null))]))
-        : null;
-      subsBoxEl.hidden = !has;
-      if (sig === trackSig) return;
-      trackSig = sig;
-      for (const t of video.querySelectorAll('track')) t.remove();
-      if (!sig) return;
-      const tr = h('track', {
-        kind: 'subtitles', srclang: 'id', label: 'Subtitle (perkiraan)', default: subsOn,
-        src: `/api/projects/${id}/preview.vtt?combo=${encodeURIComponent(key)}&v=${sig}`,
-      });
-      video.append(tr);
-      tr.track.mode = subsOn ? 'showing' : 'hidden';
+    function drawSubs() {
+      const captions = data.stt_enabled ? data.captions : {};
+      subsBoxEl.hidden = !srcSig || !segs.some((s) => captions?.[s.clip_id]?.length);
+      virtual.captions(captions);
     }
 
     function drawReviews() {
@@ -1729,47 +1639,15 @@ function projectPage(id, seq) {
     }
 
     function drawPlayBtn() {
-      playBtn.textContent = !video.paused && !video.ended ? 'Jeda' : 'Putar';
-    }
-
-    function loop() {
-      raf = 0;
-      if (stopAt != null && video.currentTime >= stopAt) video.pause();
-      tick();
-      if (!video.paused && !video.ended) raf = requestAnimationFrame(loop);
-    }
-
-    function startLoop() {
-      if (!raf) raf = requestAnimationFrame(loop);
-    }
-
-    function stopLoop() {
-      cancelAnimationFrame(raf);
-      raf = 0;
+      playBtn.textContent = virtual.playing() ? 'Jeda' : 'Putar';
     }
 
     function seek(t) {
-      if (!srcSig) return;
-      stopAt = null;
-      const max = Number.isFinite(video.duration) ? Math.min(video.duration, total || video.duration) : total;
-      const v = clamp(t, 0, Math.max(0, max - 0.01));
-      if (pending) pending.t = v;
-      else if (video.readyState > 0) video.currentTime = v;
-      tick();
+      if (srcSig) virtual.seek(toFrame(t));
     }
 
     function togglePlay() {
-      if (!srcSig) return;
-      if (pending) {
-        pending.play = !pending.play;
-        return;
-      }
-      if (video.paused || video.ended) {
-        if (video.ended || now() >= total - 0.05) video.currentTime = 0;
-        video.play().catch(() => {});
-      } else {
-        video.pause();
-      }
+      if (srcSig) virtual.toggle();
     }
 
     function jumpCut(dir) {
@@ -1786,10 +1664,9 @@ function projectPage(id, seq) {
 
     function playRange(start, end) {
       if (!srcSig || start >= end) return;
-      seek(start);
-      stopAt = Math.min(total, end);
-      if (pending) pending.play = true;
-      else video.play().catch(() => {});
+      const from = toFrame(Math.max(0, start));
+      const until = Math.ceil(Math.min(total, end) * fps() - 0.001);
+      virtual.run(from, Math.max(from + 1, until));
     }
 
     function scrubTo(e) {
@@ -1802,7 +1679,7 @@ function projectPage(id, seq) {
       const play = scrub.play;
       scrub = null;
       if (timeline.hasPointerCapture?.(e.pointerId)) timeline.releasePointerCapture(e.pointerId);
-      if (play) video.play().catch(() => {});
+      if (play) virtual.run();
     }
 
     // stepCombo pindah ke kombinasi sebelum/berikutnya (urutan Top) dengan
@@ -1812,9 +1689,7 @@ function projectPage(id, seq) {
       const i = list.findIndex((x) => x.key === key);
       const next = list[i + dir];
       if (i < 0 || !next) return;
-      const playing = (!video.paused && !video.ended) || Boolean(pending?.play);
-      const t = mapTime(segs, normSegs(next.segments), now());
-      load(next, t, playing);
+      load(next, mapTime(segs, normSegs(next.segments, fps()), now()), virtual.playing());
       // Baris yang diputar harus terlihat di daftar Top.
       const ni = i + dir;
       if (ni >= topLimit) topLimit = Math.ceil((ni + 1) / TOP_N) * TOP_N;
@@ -1836,7 +1711,7 @@ function projectPage(id, seq) {
           const dir = e.key === 'ArrowLeft' ? -1 : 1;
           if (e.shiftKey) seek(now() + dir);
           else {
-            if (!video.paused) video.pause();
+            virtual.pause();
             seek(frameStep(now(), fps(), dir));
           }
           break;
@@ -2391,7 +2266,7 @@ function projectPage(id, seq) {
         const seen = new Set();
         clips.forEach((c, i) => {
           seen.add(c.id);
-          const key = JSON.stringify([c, c.duplicate_of != null ? clipLabel(c.duplicate_of) : '', data.stt_enabled]);
+          const key = JSON.stringify([c, c.duplicate_of != null ? clipLabel(c.duplicate_of) : '', similarTo(c), data.stt_enabled]);
           let item = items.get(c.id);
           if (!item || item.key !== key) {
             const fresh = { el: clipItem(c), key };
@@ -2420,10 +2295,17 @@ function projectPage(id, seq) {
           h('img', { class: 'clip-card', loading: 'lazy', alt: `Kartu visual ${c.label}`, src: `/api/clips/${c.id}/card` }))
       : null;
     // Bendera visual hanya peringatan; tidak memengaruhi penilaian AI.
+    const similar = similarTo(c);
     const flags = [
       c.black_start ? h('span', { class: 'vis-flag', title: '1 detik pertama klip gelap.' }, 'Awal hitam') : null,
       c.frozen_end ? h('span', { class: 'vis-flag', title: 'Gambar diam di akhir klip.' }, 'Akhir beku') : null,
       ...editFlags(c),
+      similar ? h('span', {
+        class: 'vis-flag info',
+        title: similar.speech
+          ? 'Klip ini tetap bisa dipakai. Hindari menjadikan klip berucapan mirip sebagai dua versi berbeda.'
+          : 'Klip ini tetap bisa dipakai. Gambarnya mirip, jadi keduanya baru terasa sebagai versi berbeda bila ucapannya berbeda.',
+      }, similar.text) : null,
     ].filter(Boolean);
     const manualCut = hasManualCut(c);
     return h('li', { class: cls.join(' ') },
@@ -2544,6 +2426,18 @@ function projectPage(id, seq) {
       toast(e.message, 'error');
     }
     refresh();
+  }
+
+  function similarTo(c) {
+    const labels = { ucapan: [], gambar: [] };
+    for (const pair of data.similar || []) {
+      if (pair.a === c.id || pair.b === c.id) labels[pair.basis]?.push(clipLabel(pair.a === c.id ? pair.b : pair.a));
+    }
+    const text = [
+      labels.ucapan.length ? `Ucapan mirip ${labels.ucapan.join(', ')}` : '',
+      labels.gambar.length ? `Gambar mirip ${labels.gambar.join(', ')}` : '',
+    ].filter(Boolean).join(' · ');
+    return text ? { text, speech: labels.ucapan.length > 0 } : null;
   }
 
   function clipLabel(clipId) {

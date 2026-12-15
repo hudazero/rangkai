@@ -27,6 +27,8 @@ var (
 	ErrDraftAlternatives = errors.New("Ajukan dua atau tiga draf baru dengan nama berbeda. Bedakan pilihan klip, urutan, atau rentang potong setiap draf.")
 )
 
+const maxDraftRanks = 200
+
 type Draft struct {
 	ID       int64          `json:"draft_id"`
 	Name     string         `json:"name"`
@@ -478,7 +480,7 @@ func (d Draft) captions(ctx context.Context, q querier, projectID int64) ([]subt
 	for _, c := range clips {
 		switch c.TranscriptStatus {
 		case TranscriptDone:
-			byID[c.ID] = subtitle.Chunk(c.TranscriptSegments, subtitle.MaxChunkChars, c.DurationSec)
+			byID[c.ID] = c.Captions()
 		case TranscriptSkipped:
 		default:
 			return nil, ErrDraftTranscript
@@ -570,4 +572,47 @@ func (s *Store) DraftExport(ctx context.Context, o Output) (DraftExport, error) 
 
 func (s *Store) CheckDraft(ctx context.Context, projectID int64, d Draft) error {
 	return validateDraft(ctx, s.db, projectID, d)
+}
+
+func (s *Store) FindDraftRank(ctx context.Context, projectID int64, key string) (result string, found bool, err error) {
+	err = s.db.QueryRowContext(ctx,
+		`SELECT result FROM draft_ranks WHERE project_id = ? AND input_key = ?`, projectID, key).Scan(&result)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("membaca penilaian draf: %w", err)
+	}
+	return result, true, nil
+}
+
+func (s *Store) SaveDraftRank(ctx context.Context, projectID int64, key, result string) error {
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO draft_ranks (project_id, input_key, result, saved_at)
+		SELECT ?, ?, ?, `+nowSQL+`
+		WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?)
+		ON CONFLICT (project_id, input_key) DO UPDATE SET result = excluded.result, saved_at = excluded.saved_at`,
+		projectID, key, result, projectID); err != nil {
+		return fmt.Errorf("menyimpan penilaian draf: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		DELETE FROM draft_ranks WHERE project_id = ? AND input_key NOT IN (
+			SELECT input_key FROM draft_ranks WHERE project_id = ? ORDER BY saved_at DESC LIMIT ?)`,
+		projectID, projectID, maxDraftRanks); err != nil {
+		return fmt.Errorf("merapikan penilaian draf: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) LastDraftRank(ctx context.Context, projectID int64) (request string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT draft_rank_last FROM projects WHERE id = ?`, projectID).Scan(&request)
+	return request, notFoundIfNoRows(err)
+}
+
+func (s *Store) SetLastDraftRank(ctx context.Context, projectID int64, request string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE projects SET draft_rank_last = ? WHERE id = ?`, request, projectID)
+	if err != nil {
+		return fmt.Errorf("menyimpan pilihan ranking draf: %w", err)
+	}
+	return nil
 }

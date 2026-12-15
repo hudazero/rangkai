@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,8 +17,10 @@ import (
 
 	"rangkai/internal/ai"
 	"rangkai/internal/media"
+	"rangkai/internal/score"
 	"rangkai/internal/storage"
 	"rangkai/internal/store"
+	"rangkai/internal/subtitle"
 )
 
 // ---------- palsu ----------
@@ -987,5 +990,415 @@ func TestFlexNum(t *testing.T) {
 	var f flexNum
 	if err := json.Unmarshal([]byte(`"abc"`), &f); err == nil {
 		t.Error("abc harus gagal")
+	}
+}
+
+type fakeStory struct {
+	calls atomic.Int32
+	fail  error
+}
+
+func (f *fakeStory) RankDrafts(_ context.Context, input string) ([]ai.DraftGrade, error) {
+	f.calls.Add(1)
+	if f.fail != nil {
+		return nil, f.fail
+	}
+	var stories []struct {
+		ID     int             `json:"id"`
+		Scenes json.RawMessage `json:"segmen"`
+	}
+	if err := json.Unmarshal([]byte(input), &stories); err != nil {
+		return nil, err
+	}
+	grades := make([]ai.DraftGrade, len(stories))
+	for i, s := range stories {
+		grades[i] = ai.DraftGrade{Index: s.ID, Reason: "Pesan utuh.", Aspects: map[string]*int{}}
+		for _, k := range []string{"hook", "cerita", "visual", "retensi", "pesan", "sinkron", "cta", "potongan"} {
+			n := 70
+			grades[i].Aspects[k] = &n
+		}
+		if strings.Contains(string(s.Scenes), "panci") {
+			grades[i].Arc = &ai.StoryArc{Issues: []ai.StoryIssue{{
+				PairIssue: ai.PairIssue{Code: "janji_tak_terjawab", QuoteA: "kulit cerah tujuh hari"}, From: 1,
+			}}}
+		}
+	}
+	return grades, nil
+}
+
+func draftCall(name string, labels ...string) string {
+	segs := make([]string, len(labels))
+	for i, label := range labels {
+		segs[i] = fmt.Sprintf(`{"klip":%q,"mulai":0}`, label)
+	}
+	return fmt.Sprintf(`{"nama":%q,"alasan":"uji susunan","segmen":[%s]}`, name, strings.Join(segs, ","))
+}
+
+func draftsCall(drafts ...string) tc {
+	return tc{"susun_alternatif", `{"draf":[` + strings.Join(drafts, ",") + `]}`}
+}
+
+func reviewEnv(t *testing.T, lim Limits, script ...step) (*env, *fakeStory) {
+	t.Helper()
+	e, judge := newEnv(t, lim, script...), &fakeStory{}
+	e.r.d.DraftRanker = judge
+	for _, c := range []struct {
+		seg  store.Segment
+		text string
+	}{
+		{store.SegmentHook, "mau kulit cerah tujuh hari tanpa perih sama sekali"},
+		{store.SegmentHook, "mau kulit cerah tujuh hari tanpa pedih sama sekali"},
+		{store.SegmentBody, "panci anti lengket ini awet dipakai bertahun tahun"},
+		{store.SegmentBody, "serum ini meratakan warna kulit sejak pemakaian pertama"},
+	} {
+		e.addClip(c.seg, 3)
+		e.transcribe(subtitle.Segment{Start: 0.2, End: 2.8, Text: c.text})
+	}
+	return e, judge
+}
+
+func aiError(context.Context, []ai.AgentMessage, []ai.ToolDef) (ai.AgentReply, error) {
+	return ai.AgentReply{}, &ai.APIError{Status: 503, Message: "mati"}
+}
+
+func TestHeldDraftShown(t *testing.T) {
+	bad := tc{"susun_draf", draftCall("Draf", "H1", "B1")}
+	same := draftsCall(draftCall("Versi A", "H1", "B2"), draftCall("Versi B", "H2", "B2"))
+	look := func(clip string) tc { return tc{"lihat_klip", fmt.Sprintf(`{"klip":%q}`, clip)} }
+	tight := reviewLimits()
+	tight.MaxSteps = 3
+	for name, tt := range map[string]struct {
+		lim    Limits
+		script []step
+		warn   string
+		detail string
+		judged int32
+		drafts int
+	}{
+		"AI mati":        {reviewLimits(), []step{calls(bad), aiError}, "Segmen 1: ", "Gambar sambungan belum diperiksa", 1, 1},
+		"langkah habis":  {tight, []step{calls(bad), calls(look("H1"), look("B1"))}, "Segmen 1: ", "Gambar sambungan belum diperiksa", 1, 1},
+		"jawaban kosong": {reviewLimits(), []step{calls(bad), answer("")}, "Segmen 1: ", "Gambar sambungan belum diperiksa", 1, 1},
+		"versi mirip":    {reviewLimits(), []step{calls(same), aiError}, "Versi 1 dan 2 hampir sama", "Tinjauan AI tidak tersedia", 0, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, judge := reviewEnv(t, tt.lim, append(tt.script, answer("Draf tersimpan."))...)
+			run := e.send("susun draf").Run.ID
+			steps := e.waitRun(run, store.RunMenunggu).Steps
+			e.waitIdle()
+			effs := e.effects(run)
+			if len(effs) != 1 || e.ai.calls() != len(tt.script) || steps > tt.lim.MaxSteps {
+				t.Fatalf("%d kartu, %d panggilan AI, %d langkah", len(effs), e.ai.calls(), steps)
+			}
+			if got := strings.Join(effs[0].Warnings, "\n"); !strings.Contains(got, tt.warn) || !strings.Contains(effs[0].Detail, tt.detail) {
+				t.Errorf("catatan = %q, rincian = %q", got, effs[0].Detail)
+			}
+			if n := judge.calls.Load(); n != tt.judged {
+				t.Errorf("penilai dipanggil %d kali, ingin %d", n, tt.judged)
+			}
+			if _, err := e.r.Answer(e.ctx, e.pid, effs[0].ID, true); err != nil {
+				t.Fatal(err)
+			}
+			e.waitRun(run, store.RunSelesai)
+			msgs, _ := e.ai.request(len(tt.script))
+			checkPairs(t, msgs[1:])
+			if saved, err := e.st.ListDrafts(e.ctx, e.pid); err != nil || len(saved) != tt.drafts {
+				t.Errorf("draf tersimpan = %d, %v; ingin %d", len(saved), err, tt.drafts)
+			}
+		})
+	}
+}
+
+func TestHeldDraftAfterCard(t *testing.T) {
+	bad := tc{"susun_draf", draftCall("Draf", "H1", "B1")}
+	same := draftsCall(draftCall("Versi A", "H1", "B2"), draftCall("Versi B", "H2", "B2"))
+	cut := tc{"potong_klip", `{"klip":"H2","buang_awal":1}`}
+	one := reviewLimits()
+	one.MaxSteps = 4
+	for name, tt := range map[string]struct {
+		lim    Limits
+		script []step
+		allow  bool
+		cards  []string
+		warns  []string
+		calls  int
+	}{
+		"draf lalu potong":       {reviewLimits(), []step{calls(bad, cut), aiError}, false, []string{"potong_klip", "susun_draf"}, []string{"Segmen 1: "}, 2},
+		"potong lalu draf":       {reviewLimits(), []step{calls(cut, bad), aiError}, true, []string{"potong_klip", "susun_draf"}, []string{"Segmen 1: "}, 2},
+		"potong di ronde lain":   {reviewLimits(), []step{calls(bad), calls(cut), aiError}, true, []string{"potong_klip", "susun_draf"}, []string{"Segmen 1: "}, 3},
+		"langkah habis":          {one, []step{calls(bad), calls(tc{"lihat_klip", `{"klip":"H1"}`}, tc{"lihat_klip", `{"klip":"B1"}`}, cut)}, false, []string{"potong_klip", "susun_draf"}, []string{"Segmen 1: "}, 2},
+		"dikirim ulang":          {reviewLimits(), []step{calls(bad, cut), calls(bad)}, false, []string{"potong_klip", "susun_draf"}, []string{"Segmen 1: "}, 2},
+		"dua draf ditahan":       {reviewLimits(), []step{calls(same, bad, cut), aiError}, false, []string{"potong_klip", "susun_alternatif", "susun_draf"}, []string{"Versi 1 dan 2 hampir sama", "Segmen 1: "}, 2},
+		"draf lain sudah tampil": {reviewLimits(), []step{calls(bad, tc{"susun_draf", draftCall("Draf", "H1", "B2")}), aiError}, false, []string{"susun_draf", "susun_draf"}, []string{"Segmen 1: "}, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := reviewEnv(t, tt.lim, append(tt.script, answer("Selesai."))...)
+			run := e.send("susun draf").Run.ID
+			e.waitRun(run, store.RunMenunggu)
+			e.waitIdle()
+			effs := e.effects(run)
+			if len(effs) != 1 {
+				t.Fatalf("kartu pertama = %+v", effs)
+			}
+			if _, err := e.r.Answer(e.ctx, e.pid, effs[0].ID, tt.allow); err != nil {
+				t.Fatal(err)
+			}
+			e.waitRun(run, store.RunMenunggu)
+			e.waitIdle()
+			effs = e.effects(run)
+			var tools []string
+			for _, eff := range effs {
+				tools = append(tools, eff.Tool)
+			}
+			if !slices.Equal(tools, tt.cards) || e.ai.calls() != tt.calls {
+				t.Fatalf("kartu = %v setelah %d panggilan AI, ingin %v", tools, e.ai.calls(), tt.cards)
+			}
+			for i, want := range tt.warns {
+				if got := strings.Join(effs[i+1].Warnings, "\n"); !strings.Contains(got, want) {
+					t.Errorf("catatan kartu %d = %q, ingin %q", i+2, got, want)
+				}
+			}
+			for _, eff := range effs[1:] {
+				if _, err := e.r.Answer(e.ctx, e.pid, eff.ID, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.waitRun(run, store.RunSelesai)
+			msgs, _ := e.ai.request(tt.calls)
+			checkPairs(t, msgs[1:])
+		})
+	}
+}
+
+func TestHeldDraftsInOneRound(t *testing.T) {
+	a, b := tc{"susun_draf", draftCall("Draf A", "H1", "B1")}, tc{"susun_draf", draftCall("Draf B", "H2", "B1")}
+	cut := func(label string) tc { return tc{"potong_klip", fmt.Sprintf(`{"klip":%q,"buang_awal":1}`, label)} }
+	for name, tt := range map[string]struct {
+		script []step
+		held   int
+		cards  [][]string
+	}{
+		"dua draf":       {[]step{calls(a, b), aiError}, 2, [][]string{{"susun_draf", "susun_draf"}}},
+		"batas usulan":   {[]step{calls(a, cut("H1"), cut("H2"), cut("B2")), aiError}, 1, [][]string{{"potong_klip", "potong_klip"}, {"susun_draf"}}},
+		"dua lalu batas": {[]step{calls(a, b, cut("H2"), cut("B2")), aiError}, 2, [][]string{{"potong_klip"}, {"susun_draf", "susun_draf"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := reviewEnv(t, reviewLimits(), append(tt.script, answer("Selesai."))...)
+			run := e.send("susun draf").Run.ID
+			seen := 0
+			for i, want := range tt.cards {
+				e.waitRun(run, store.RunMenunggu)
+				e.waitIdle()
+				var tools []string
+				effs := e.effects(run)[seen:]
+				for _, eff := range effs {
+					tools = append(tools, eff.Tool)
+				}
+				if !slices.Equal(tools, want) {
+					t.Fatalf("kartu tahap %d = %v, ingin %v", i+1, tools, want)
+				}
+				seen += len(effs)
+				for _, eff := range effs {
+					if _, err := e.r.Answer(e.ctx, e.pid, eff.ID, false); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			e.waitRun(run, store.RunSelesai)
+			held := 0
+			for _, text := range e.toolResults(run) {
+				if strings.Contains(text, "Kartu belum ditampilkan") {
+					held++
+				}
+			}
+			if held != tt.held {
+				t.Errorf("draf ditahan = %d, ingin %d", held, tt.held)
+			}
+			msgs, _ := e.ai.request(len(tt.script))
+			checkPairs(t, msgs[1:])
+		})
+	}
+}
+
+func TestHeldDraftClipChanged(t *testing.T) {
+	bad := tc{"susun_draf", draftCall("Draf", "H1", "B1")}
+	for name, tt := range map[string]struct {
+		label string
+		cards int
+	}{"klip draf dipotong": {"H1", 1}, "klip lain dipotong": {"H2", 2}} {
+		t.Run(name, func(t *testing.T) {
+			var e *env
+			e, _ = reviewEnv(t, reviewLimits(), calls(bad, tc{"potong_klip", fmt.Sprintf(`{"klip":%q,"buang_awal":1}`, tt.label)}),
+				func(ctx context.Context, msgs []ai.AgentMessage, tools []ai.ToolDef) (ai.AgentReply, error) {
+					e.finishQueued(2)
+					return aiError(ctx, msgs, tools)
+				})
+			run := e.send("susun draf lalu potong").Run.ID
+			e.waitRun(run, store.RunMenunggu)
+			e.waitIdle()
+			if _, err := e.r.Answer(e.ctx, e.pid, e.effects(run)[0].ID, true); err != nil {
+				t.Fatal(err)
+			}
+			want := store.RunMenunggu
+			if tt.cards == 1 {
+				want = store.RunGagal
+			}
+			e.waitRun(run, want)
+			e.waitIdle()
+			if effs := e.effects(run); len(effs) != tt.cards {
+				t.Errorf("%d kartu, ingin %d", len(effs), tt.cards)
+			}
+			stale := slices.ContainsFunc(e.toolResults(run), func(text string) bool { return strings.Contains(text, "berubah sejak susunannya ditinjau") })
+			if stale != (tt.cards == 1) {
+				t.Errorf("keterangan klip berubah = %v", stale)
+			}
+		})
+	}
+}
+
+func TestHeldDraftReplaced(t *testing.T) {
+	bad, good := tc{"susun_draf", draftCall("Draf", "H1", "B1")}, tc{"susun_draf", draftCall("Draf", "H1", "B2")}
+	e, _ := reviewEnv(t, reviewLimits(), calls(bad), calls(good), aiError)
+	run := e.send("susun draf").Run.ID
+	e.waitRun(run, store.RunMenunggu)
+	e.waitIdle()
+	if _, err := e.r.Answer(e.ctx, e.pid, e.effects(run)[0].ID, true); err != nil {
+		t.Fatal(err)
+	}
+	e.waitRun(run, store.RunGagal)
+	if effs := e.effects(run); len(effs) != 1 {
+		t.Errorf("draf yang sudah diperbaiki tidak boleh tampil lagi, ada %d kartu", len(effs))
+	}
+}
+
+func TestHeldDraftDropped(t *testing.T) {
+	e, _ := reviewEnv(t, reviewLimits(), calls(tc{"susun_draf", draftCall("Draf", "H1", "B1")}), answer("Bahan belum cocok."))
+	run := e.send("susun draf").Run.ID
+	e.waitRun(run, store.RunSelesai)
+	if effs := e.effects(run); len(effs) != 0 {
+		t.Errorf("jawaban AI menggantikan draf yang ditahan, tetapi ada %d kartu", len(effs))
+	}
+}
+
+func TestReviewFindings(t *testing.T) {
+	n := func(v int) *int { return &v }
+	weak := joinFindings(score.DraftRank{Joins: []score.DraftJoin{
+		{After: 1, Score: n(35), Reason: "a"}, {After: 2, Score: n(80), Reason: "b"}, {After: 3, Score: n(10), Reason: "c"}, {After: 4},
+	}})
+	if len(weak) != 2 || !strings.HasPrefix(weak[0], "Gambar sambungan 3 ke 4 dinilai 10/100") {
+		t.Errorf("temuan sambungan = %q", weak)
+	}
+	got := listFindings([][]string{{"1", "2", "3", "4", "5"}, {"6"}})
+	if want := []string{"Versi 1: 1", "Versi 1: 2", "Versi 1: 3 Ada 2 temuan lain.", "Versi 2: 6"}; !slices.Equal(got, want) {
+		t.Errorf("daftar temuan = %q, ingin %q", got, want)
+	}
+	clip := store.Clip{ID: 1, Label: "H1", DurationSec: 3, HasAudio: true, TranscriptStatus: store.TranscriptDone,
+		TranscriptSegments: []subtitle.Segment{{Start: 0.2, End: 3.6, Text: "ucapan"}}}
+	for out, cut := range map[int]bool{90: false, 60: true} {
+		d := store.Draft{Segments: []store.DraftSegment{{ClipID: 1, OutFrame: out, Volume: 100}}}
+		if got := cutSpeech(d, 30, map[int64]store.Clip{1: clip}); (len(got) == 1) != cut || cut && !strings.Contains(got[0], "0.20–3.00") {
+			t.Errorf("potongan di frame %d = %q", out, got)
+		}
+	}
+}
+
+func reviewLimits() Limits {
+	lim := testLimits()
+	lim.TurnBudget = 4 * time.Minute
+	return lim
+}
+
+func TestAlternativesHoldSimilar(t *testing.T) {
+	same := draftsCall(draftCall("Versi A", "H1", "B2"), draftCall("Versi B", "H2", "B2"))
+	twins := "Versi 1 dan 2 hampir sama karena hanya menukar klip mirip atau menggeser sedikit potongan."
+	poor := draftsCall(draftCall("Versi A", "H1", "B1"), draftCall("Versi B", "H2", "B1"))
+	for name, tt := range map[string]struct {
+		first  tc
+		second tc
+		want   []string
+		judged int32
+	}{
+		"dikirim ulang":        {same, same, []string{twins}, 1},
+		"mirip dan bermasalah": {poor, poor, []string{twins, "Versi 1: Segmen 1", "Versi 2: Segmen 1"}, 1},
+		"diganti":              {same, draftsCall(draftCall("Versi A", "H1", "B2"), draftCall("Versi B", "B2", "H1")), nil, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var judge *fakeStory
+			e, f := reviewEnv(t, reviewLimits(), calls(tt.first),
+				func(ctx context.Context, msgs []ai.AgentMessage, tools []ai.ToolDef) (ai.AgentReply, error) {
+					if c := lastToolContent(msgs); !strings.Contains(c, "Versi 1 dan 2 hampir sama") || !strings.Contains(c, "Kartu belum ditampilkan") {
+						t.Errorf("versi kembar harus ditahan: %q", c)
+					}
+					if n := judge.calls.Load(); n != 0 {
+						t.Errorf("versi kembar sudah dinilai %d kali sebelum diperbaiki", n)
+					}
+					return calls(tt.second)(ctx, msgs, tools)
+				})
+			judge = f
+			run := e.send("buat dua versi").Run.ID
+			e.waitRun(run, store.RunMenunggu)
+			effs := e.effects(run)
+			if len(effs) != 1 || !slices.EqualFunc(effs[0].Warnings, tt.want, strings.HasPrefix) {
+				t.Fatalf("kartu = %+v, ingin catatan %q", effs, tt.want)
+			}
+			if n := judge.calls.Load(); n != tt.judged {
+				t.Errorf("penilai dipanggil %d kali, ingin %d", n, tt.judged)
+			}
+		})
+	}
+}
+
+func TestDraftSelfReview(t *testing.T) {
+	bad, good := tc{"susun_draf", draftCall("Draf", "H1", "B1")}, tc{"susun_draf", draftCall("Draf", "H1", "B2")}
+	chopped := tc{"susun_draf", `{"nama":"Draf","alasan":"uji susunan","segmen":[{"klip":"H1","mulai":0,"selesai":1.5},{"klip":"B2","mulai":0}]}`}
+	short, single := testLimits(), reviewLimits()
+	single.MaxProposals = 1
+	for name, tt := range map[string]struct {
+		lim    Limits
+		steps  [][]tc
+		setup  func(*env, *fakeStory)
+		held   string
+		warn   string
+		detail string
+		judged int32
+	}{
+		"diperbaiki":         {lim: reviewLimits(), steps: [][]tc{{bad}, {good}}, held: "Segmen 1: ", judged: 2},
+		"dikirim ulang":      {lim: reviewLimits(), steps: [][]tc{{bad}, {bad}}, held: "Segmen 1: ", warn: "Segmen 1: ", judged: 1},
+		"susunan baik":       {lim: reviewLimits(), steps: [][]tc{{good}}, judged: 1},
+		"dua versi":          {lim: reviewLimits(), steps: [][]tc{{draftsCall(draftCall("A", "H1", "B2"), draftCall("B", "H1", "B1"))}, {good}}, held: "Versi 2: Segmen 1: ", judged: 2},
+		"penilai gagal":      {lim: reviewLimits(), steps: [][]tc{{good}}, setup: func(_ *env, f *fakeStory) { f.fail = errors.New("mati") }, detail: "Tinjauan AI tidak tersedia", judged: 1},
+		"tanpa penilai":      {lim: reviewLimits(), steps: [][]tc{{chopped}, {chopped}}, setup: func(e *env, _ *fakeStory) { e.r.d.DraftRanker = nil }, held: "berakhir di tengah ucapan", warn: "berakhir di tengah ucapan"},
+		"waktu hampir habis": {lim: short, steps: [][]tc{{bad}}, detail: "Tinjauan AI dilewati"},
+		"batas usulan":       {lim: single, steps: [][]tc{{good, bad}}, judged: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var script []step
+			for i, cs := range tt.steps {
+				script = append(script, func(ctx context.Context, msgs []ai.AgentMessage, tools []ai.ToolDef) (ai.AgentReply, error) {
+					if c := lastToolContent(msgs); i > 0 && (!strings.Contains(c, tt.held) || !strings.Contains(c, "Kartu belum ditampilkan") || !strings.Contains(c, "temuan tinjauan")) {
+						t.Errorf("hasil tinjauan = %q, ingin memuat %q", c, tt.held)
+					}
+					return calls(cs...)(ctx, msgs, tools)
+				})
+			}
+			e, judge := reviewEnv(t, tt.lim, script...)
+			if tt.setup != nil {
+				tt.setup(e, judge)
+			}
+			run := e.send("susun draf").Run.ID
+			e.waitRun(run, store.RunMenunggu)
+			effs := e.effects(run)
+			if len(effs) != 1 || e.ai.calls() != len(tt.steps) {
+				t.Fatalf("%d kartu setelah %d langkah: %+v", len(effs), e.ai.calls(), effs)
+			}
+			if got := strings.Join(effs[0].Warnings, "\n"); (tt.warn == "") != (got == "") || !strings.Contains(got, tt.warn) {
+				t.Errorf("catatan kartu = %q, ingin %q", got, tt.warn)
+			}
+			if tt.detail != "" && !strings.Contains(effs[0].Detail, tt.detail) || tt.detail == "" && strings.Contains(effs[0].Detail, "Tinjauan AI") {
+				t.Errorf("rincian kartu = %q, ingin %q", effs[0].Detail, tt.detail)
+			}
+			if n := judge.calls.Load(); n != tt.judged {
+				t.Errorf("penilai dipanggil %d kali, ingin %d", n, tt.judged)
+			}
+		})
 	}
 }

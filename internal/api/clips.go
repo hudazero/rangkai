@@ -269,11 +269,6 @@ func (s *server) handleDeleteClip(w http.ResponseWriter, r *http.Request) {
 		files = append(files, s.Layout.Output(o.ProjectID, o.ID))
 	}
 	s.removeFiles(files...)
-	// Cache pratinjau proyek dihapus seluruhnya: sederhana dan aman, karena
-	// pratinjau dirakit ulang dalam hitungan detik saat diputar lagi.
-	if err := s.Layout.RemovePreviews(c.ProjectID); err != nil {
-		s.Log.Warn("gagal menghapus cache pratinjau", "project", c.ProjectID, "err", err)
-	}
 	// Klip yang tadinya ditandai duplikat dari klip ini kini bisa jadi aslinya.
 	s.recheckDuplicates(ctx, c.ProjectID)
 	// Pasangan yang memakai klip ini mungkin masih antre untuk dinilai AI;

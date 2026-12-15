@@ -90,7 +90,7 @@ func (w *Worker) nextScore(ctx context.Context) bool {
 	if w.ScorePaused() != "" {
 		return false
 	}
-	if w.scoreDirty.Swap(false) ||
+	if w.scoreDirty.Swap(false) || w.visionDue() ||
 		(len(w.visionJobs) == 0 && len(w.rankJobs) == 0 && len(w.scoreJobs) == 0 && time.Since(w.scoreScanAt) >= scoreRescan) {
 		ranks, pairs, err := w.scanAI(ctx)
 		w.scoreScanAt = time.Now()
@@ -147,7 +147,7 @@ func (w *Worker) nextScore(ctx context.Context) bool {
 		job := w.visionJobs[0]
 		w.visionJobs = w.visionJobs[1:]
 		w.describeOne(ctx, job)
-		if len(w.visionJobs) == 0 || w.visionOff || time.Now().Before(w.visionRetry) {
+		if len(w.visionJobs) == 0 || !w.visionReady() {
 			w.scoreDirty.Store(true)
 		}
 	default:
@@ -160,19 +160,33 @@ func (w *Worker) nextScore(ctx context.Context) bool {
 // dinilai dari proyek yang memenuhi syarat penilaian AI, proyek terbaru
 // dulu. Syaratnya (store.ListAIProjects): proyek sudah disusun lewat tombol
 // "Susun kombinasi", atau sudah punya output (perilaku lama untuk proyek
-// yang pernah dirender). Proyek yang belum disusun dan belum dirender tidak
-// memanggil AI sama sekali. Dalam proyek yang memenuhi syarat, pasangan
-// diturunkan dari klip, bukan dari output. Aturan mana yang perlu dinilai ada
-// di score.Build supaya sama persis dengan yang ditampilkan API.
+// yang pernah dirender). Analisis visual klip juga berlaku untuk proyek yang
+// memakai Draf AI (store.ListVisionProjects); slot dan pasangannya tetap
+// menunggu "Susun kombinasi". Proyek lain tidak memanggil AI sama sekali.
+// Dalam proyek yang memenuhi syarat, pasangan diturunkan dari klip, bukan dari
+// output. Aturan mana yang perlu dinilai ada di score.Build supaya sama persis
+// dengan yang ditampilkan API.
 func (w *Worker) scanAI(ctx context.Context) (ranks []score.RankJob, pairs []score.Job, err error) {
 	w.visionJobs = nil
 	w.rankChanged = false
-	vision := w.describer != nil && !w.visionOff && !time.Now().Before(w.visionRetry)
+	vision := w.visionReady()
+	var retries []visionJob
+	defer func() { w.visionJobs = append(w.visionJobs, retries...) }()
 	pairVersion := w.opts.Scorer.ScoreVersion()
 	rankVersion := w.opts.Scorer.RankVersion()
-	projects, err := w.store.ListAIProjects(ctx)
+	arranged, err := w.store.ListAIProjects(ctx)
 	if err != nil {
 		return nil, nil, err
+	}
+	classic := make(map[int64]bool, len(arranged))
+	for _, p := range arranged {
+		classic[p.ID] = true
+	}
+	projects := arranged
+	if vision {
+		if projects, err = w.store.ListVisionProjects(ctx); err != nil {
+			return nil, nil, err
+		}
 	}
 	for _, p := range projects {
 		clips, err := w.store.ListClips(ctx, p.ID)
@@ -184,16 +198,23 @@ func (w *Worker) scanAI(ctx context.Context) (ranks []score.RankJob, pairs []sco
 				if c.Status != store.ClipReady || !score.Planned(c) || c.DurationSec <= 0 {
 					continue
 				}
-				if v, skip := w.visionSkip[c.ID]; skip && v == c.MediaRevision {
+				skip, retry := w.visionBlocked(c.ID, c.MediaRevision)
+				if _, ok := score.Visual(c, pairVersion); ok || skip {
 					continue
 				}
-				if _, ok := score.Visual(c, pairVersion); !ok {
-					w.visionJobs = append(w.visionJobs, visionJob{p.ID, c.ID, c.MediaRevision, c.DurationSec, p.FPS, c.BlackStart || c.FrozenEnd})
+				job := visionJob{p.ID, c.ID, c.MediaRevision, c.DurationSec, p.FPS, c.BlackStart || c.FrozenEnd}
+				if retry {
+					retries = append(retries, job)
+				} else {
+					w.visionJobs = append(w.visionJobs, job)
 				}
 			}
 			if len(w.visionJobs) > 0 {
 				break
 			}
+		}
+		if !classic[p.ID] {
+			continue
 		}
 		saved, err := w.store.ListPairScores(ctx, p.ID)
 		if err != nil {
@@ -278,7 +299,7 @@ func (w *Worker) scoreOne(ctx context.Context, job score.Job) {
 	// sejak dipindai. Pasangan seperti itu dibuang tanpa memanggil AI supaya
 	// kuota tidak terbuang untuk hasil yang tidak akan tersimpan.
 	input := ai.PairInput{Kind: job.Kind, A: job.TextA, B: job.TextB, EndA: job.EndA, StartB: job.StartB}
-	if job.Direct && !w.visionOff {
+	if job.Direct && w.edgeRejects < maxVisionRejects && !w.VisionOff() {
 		a, b, err := w.store.VisionPair(ctx, job.From, job.To, job.RevA, job.RevB, ai.VisionVersion(w.opts.Scorer.ScoreVersion()))
 		if err != nil {
 			if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
@@ -301,12 +322,13 @@ func (w *Worker) scoreOne(ctx context.Context, job score.Job) {
 	raw, err := w.opts.Scorer.ScorePair(callCtx, input)
 	if input.Boundary != "" && (errors.Is(err, ai.ErrNoVision) || apiStatus(err) == http.StatusRequestEntityTooLarge) {
 		if errors.Is(err, ai.ErrNoVision) {
-			w.visionOff = true
-			w.scoreDirty.Store(true)
+			w.edgeRejects++
 			log.Info("model menolak gambar sambungan, memakai deskripsi")
 		}
 		input.Boundary = ""
 		raw, err = w.opts.Scorer.ScorePair(callCtx, input)
+	} else if input.Boundary != "" && err == nil {
+		w.edgeRejects = 0
 	}
 	cancel()
 	if ctx.Err() != nil {

@@ -646,15 +646,19 @@ func reason(is Issue) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	return def.describe(is), true
+}
+
+func (d codeDef) describe(is Issue) string {
 	switch {
 	case is.QuoteA != "" && is.QuoteB != "":
-		return def.title + ": “" + shortQuote(is.QuoteA) + "” vs “" + shortQuote(is.QuoteB) + "”", true
+		return d.title + ": “" + shortQuote(is.QuoteA) + "” vs “" + shortQuote(is.QuoteB) + "”"
 	case is.QuoteA != "":
-		return def.title + ": “" + shortQuote(is.QuoteA) + "”", true
+		return d.title + ": “" + shortQuote(is.QuoteA) + "”"
 	case is.QuoteB != "":
-		return def.title + ": “" + shortQuote(is.QuoteB) + "”", true
+		return d.title + ": “" + shortQuote(is.QuoteB) + "”"
 	}
-	return def.title, true
+	return d.title
 }
 
 // shortQuote memotong kutipan menjadi maxReasonQuote rune lalu menambah "…".

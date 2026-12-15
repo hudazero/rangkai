@@ -191,6 +191,13 @@ func (c Clip) AnalysisKey() (string, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
+func (c Clip) Captions() []subtitle.Segment {
+	if c.TranscriptStatus != TranscriptDone {
+		return nil
+	}
+	return subtitle.Captions(c.TranscriptSegments, c.DurationSec)
+}
+
 // Basis mengembalikan nilai klip yang diperiksa ulang saat usulan dijalankan.
 func (c Clip) Basis() ClipBasis {
 	return ClipBasis{

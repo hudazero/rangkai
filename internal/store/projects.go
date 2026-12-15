@@ -19,6 +19,7 @@ type Project struct {
 	// ArrangedAt adalah waktu pengguna menekan "Susun kombinasi" (format sama
 	// dengan CreatedAt), atau nil bila belum disusun. Lihat SetArranged.
 	ArrangedAt *string `json:"arranged_at"`
+	DraftAIAt  *string `json:"draft_ai_at"`
 }
 
 // NewProject adalah data untuk membuat proyek baru.
@@ -30,15 +31,19 @@ type NewProject struct {
 	TrimSilence bool
 }
 
-const projectCols = `id, name, width, height, fps, trim_silence, created_at, arranged_at`
+const projectCols = `id, name, width, height, fps, trim_silence, created_at, arranged_at, draft_ai_at`
 
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var p Project
-	var arranged sql.NullString
-	err := row.Scan(&p.ID, &p.Name, &p.Width, &p.Height, &p.FPS, &p.TrimSilence, &p.CreatedAt, &arranged)
+	var arranged, draftAI sql.NullString
+	err := row.Scan(&p.ID, &p.Name, &p.Width, &p.Height, &p.FPS, &p.TrimSilence, &p.CreatedAt, &arranged, &draftAI)
 	if arranged.Valid {
 		v := arranged.String
 		p.ArrangedAt = &v
+	}
+	if draftAI.Valid {
+		v := draftAI.String
+		p.DraftAIAt = &v
 	}
 	return p, err
 }
@@ -67,6 +72,14 @@ func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
 func (s *Store) ListAIProjects(ctx context.Context) ([]Project, error) {
 	return s.queryProjects(ctx, `
 		WHERE arranged_at IS NOT NULL
+			OR EXISTS (SELECT 1 FROM outputs o WHERE o.project_id = projects.id AND o.draft_json = '')
+		ORDER BY id DESC`)
+}
+
+func (s *Store) ListVisionProjects(ctx context.Context) ([]Project, error) {
+	return s.queryProjects(ctx, `
+		WHERE arranged_at IS NOT NULL
+			OR draft_ai_at IS NOT NULL
 			OR EXISTS (SELECT 1 FROM outputs o WHERE o.project_id = projects.id AND o.draft_json = '')
 		ORDER BY id DESC`)
 }
@@ -123,6 +136,18 @@ func (s *Store) SetArranged(ctx context.Context, projectID int64) error {
 		`UPDATE projects SET arranged_at = COALESCE(arranged_at, `+nowSQL+`) WHERE id = ?`, projectID)
 	if err != nil {
 		return fmt.Errorf("menandai proyek sudah disusun: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) SetDraftAI(ctx context.Context, projectID int64) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE projects SET draft_ai_at = COALESCE(draft_ai_at, `+nowSQL+`) WHERE id = ?`, projectID)
+	if err != nil {
+		return fmt.Errorf("menandai proyek memakai Draf AI: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound

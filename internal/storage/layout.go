@@ -8,20 +8,14 @@
 //	  projects/{id}/clips/{clipID}.stt.flac   audio sementara untuk transkrip
 //	  projects/{id}/clips/{clipID}.card.jpg   kartu visual 2x2 klip
 //	  projects/{id}/outputs/{outputID}.mp4    video hasil kombinasi
-//	  projects/{id}/previews/{hash}.mp4       cache pratinjau kombinasi (boleh dihapus kapan saja)
 package storage
 
 import (
-	"cmp"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // Layout menghitung path file di bawah folder data Root.
@@ -94,111 +88,18 @@ func (l Layout) Output(projectID, outputID int64) string {
 	return filepath.Join(l.ProjectDir(projectID), "outputs", strconv.FormatInt(outputID, 10)+".mp4")
 }
 
-// PreviewDir adalah folder cache pratinjau kombinasi milik satu proyek.
-// Folder ini tidak dibuat oleh EnsureProjectDirs; media.Tools.Preview
-// membuatnya saat pratinjau pertama dirakit.
-func (l Layout) PreviewDir(projectID int64) string {
-	return filepath.Join(l.ProjectDir(projectID), "previews")
-}
-
-// PreviewFile adalah path pratinjau untuk inputKey (lihat PreviewInputKey).
-// Nama file hanya berisi 16 karakter heksadesimal pertama dari
-// sha256(inputKey), jadi tidak pernah berasal dari input mentah.
-func (l Layout) PreviewFile(projectID int64, inputKey string) string {
-	sum := sha256.Sum256([]byte(inputKey))
-	return filepath.Join(l.PreviewDir(projectID), hex.EncodeToString(sum[:])[:16]+".mp4")
-}
-
-// PreviewClip adalah identitas satu klip ternormalisasi untuk kunci cache
-// pratinjau: id klip serta ukuran dan waktu ubah file Layout.Clip.
-type PreviewClip struct {
-	ID      int64
-	Size    int64
-	ModTime time.Time
-}
-
-// PreviewInputKey menyusun kunci cache pratinjau dari combo key dan klip
-// penyusunnya (berurutan). Normalisasi ulang mengubah ukuran atau waktu ubah
-// file klip, jadi kuncinya ikut berubah dan pratinjau lama tidak terpakai.
-func PreviewInputKey(comboKey string, clips []PreviewClip) string {
-	var b strings.Builder
-	b.WriteString(comboKey)
-	for _, c := range clips {
-		b.WriteString("|")
-		b.WriteString(strconv.FormatInt(c.ID, 10))
-		b.WriteString(":")
-		b.WriteString(strconv.FormatInt(c.Size, 10))
-		b.WriteString(":")
-		b.WriteString(strconv.FormatInt(c.ModTime.UnixNano(), 10))
-	}
-	return b.String()
-}
-
-// RemovePreviews menghapus seluruh cache pratinjau proyek, misalnya saat
-// klip dihapus. Folder yang tidak ada tidak dianggap error.
-func (l Layout) RemovePreviews(projectID int64) error {
-	return os.RemoveAll(l.PreviewDir(projectID))
-}
-
-// PrunePreviews menjaga cache pratinjau proyek paling banyak keep file .mp4.
-// File dengan waktu ubah paling lama dihapus lebih dulu, jadi pemanggil
-// perlu memperbarui waktu ubah (os.Chtimes) setiap kali pratinjau dilayani.
-// File yang gagal dihapus (misalnya sedang dibuka di Windows) dilewati dan
-// error-nya digabung. Mengembalikan jumlah file yang terhapus.
-func (l Layout) PrunePreviews(projectID int64, keep int) (int, error) {
-	keep = max(keep, 0)
-	dir := l.PreviewDir(projectID)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	type file struct {
-		path string
-		mod  time.Time
-	}
-	var files []file
-	for _, e := range entries {
-		if !e.Type().IsRegular() || filepath.Ext(e.Name()) != ".mp4" {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue // sudah terhapus di antara ReadDir dan Info
-		}
-		files = append(files, file{filepath.Join(dir, e.Name()), info.ModTime()})
-	}
-	if len(files) <= keep {
-		return 0, nil
-	}
-	slices.SortFunc(files, func(a, b file) int {
-		return cmp.Or(a.mod.Compare(b.mod), strings.Compare(a.path, b.path))
-	})
-	removed := 0
-	var errs []error
-	for _, f := range files[:len(files)-keep] {
-		if err := os.Remove(f.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, err)
-			continue
-		}
-		removed++
-	}
-	return removed, errors.Join(errs...)
-}
-
 // tempDirs adalah subfolder proyek yang bisa berisi sisa file sementara:
-// pratinjau, klip hasil normalisasi (.mp4.{acak}.tmp, .card.jpg.{acak}.tmp,
-// subtitle), dan output render (.mp4.{acak}.tmp beserta daftar concat-nya).
-var tempDirs = []string{"previews", "clips", "outputs"}
+// klip hasil normalisasi (.mp4.{acak}.tmp, .card.jpg.{acak}.tmp, subtitle)
+// dan output render (.mp4.{acak}.tmp beserta daftar concat-nya).
+var tempDirs = []string{"clips", "outputs"}
 
 // RemoveTemps menghapus sisa file sementara di semua proyek: file berakhiran
-// .tmp dan daftar concat (concat-*.txt) di folder previews, clips, dan
-// outputs, yang tertinggal bila proses mati di tengah normalisasi, render,
-// atau perakitan pratinjau. Dipanggil sekali saat start, sebelum worker
-// berjalan dan sebelum ada permintaan pratinjau, jadi tidak ada pekerjaan
-// yang sedang memakai file itu. Mengembalikan jumlah file yang terhapus.
+// .tmp dan daftar concat (concat-*.txt) di folder clips dan outputs, yang
+// tertinggal bila proses mati di tengah normalisasi atau render, serta
+// folder previews berisi cache pratinjau versi lama yang tidak dipakai lagi.
+// Dipanggil sekali saat start, sebelum worker berjalan, jadi tidak ada
+// pekerjaan yang sedang memakai file itu. Mengembalikan jumlah file dan
+// folder cache yang terhapus.
 func (l Layout) RemoveTemps() (int, error) {
 	projects, err := os.ReadDir(filepath.Join(l.Root, "projects"))
 	if err != nil {
@@ -212,6 +113,14 @@ func (l Layout) RemoveTemps() (int, error) {
 	for _, p := range projects {
 		if !p.IsDir() {
 			continue
+		}
+		previews := filepath.Join(l.Root, "projects", p.Name(), "previews")
+		if _, err := os.Stat(previews); err == nil {
+			if err := os.RemoveAll(previews); err != nil {
+				errs = append(errs, err)
+			} else {
+				removed++
+			}
 		}
 		for _, sub := range tempDirs {
 			dir := filepath.Join(l.Root, "projects", p.Name(), sub)
@@ -241,10 +150,9 @@ func isTempName(name string) bool {
 
 // RemoveOrphanProjects menghapus folder projects/{id} yang proyeknya sudah
 // dihapus (deleted mengembalikan true). Folder seperti ini bisa tertinggal
-// bila penghapusan proyek gagal karena file masih dibuka (di Windows) atau
-// pratinjau yang sedang dirakit menulis lagi ke folder proyek setelah
-// dihapus. Folder yang namanya bukan id proyek dibiarkan. Dipanggil saat
-// start sebelum worker berjalan. Mengembalikan jumlah folder yang terhapus.
+// bila penghapusan proyek gagal karena file masih dibuka (di Windows).
+// Folder yang namanya bukan id proyek dibiarkan. Dipanggil saat start
+// sebelum worker berjalan. Mengembalikan jumlah folder yang terhapus.
 func (l Layout) RemoveOrphanProjects(deleted func(id int64) (bool, error)) (int, error) {
 	projects, err := os.ReadDir(filepath.Join(l.Root, "projects"))
 	if err != nil {

@@ -294,6 +294,18 @@ func TestWorkerFlagsReexportedDuplicate(t *testing.T) {
 	if d := m[b1.ID].DuplicateOf; d != nil {
 		t.Errorf("B1 rekaman lain, tetapi ditandai duplikat dari %d", *d)
 	}
+	gone, cancelGone := context.WithCancel(ctx)
+	cancelGone()
+	for range 2 {
+		list, err := st.ListClips(ctx, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checker.Looks(gone, p.ID, list)
+		if pairs := checker.Looks(ctx, p.ID, list); len(pairs) != 1 || pairs[0] != [2]int64{h1.ID, h2.ID} {
+			t.Errorf("klip bergambar mirip = %v, ingin [[%d %d]]", pairs, h1.ID, h2.ID)
+		}
+	}
 
 	// Setelah ditandai "bukan duplikat", pengecekan ulang tidak menandainya lagi.
 	if _, err := st.IgnoreDuplicate(ctx, h2.ID); err != nil {

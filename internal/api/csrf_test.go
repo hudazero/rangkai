@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -372,4 +373,32 @@ func TestAgentHostCheck(t *testing.T) {
 			t.Errorf("GET %s dengan Host asing sempat membuka stream", path)
 		}
 	}
+}
+
+func TestDraftMediaGuard(t *testing.T) {
+	e := newEnv(t, 1<<20)
+	p := e.createProject(t)
+	wantStatus(t, e.upload(t, p.ID, "hook", [2]string{"h.mp4", "isi"}), http.StatusCreated)
+	e.markReady(t)
+	clips, err := e.st.ListClips(context.Background(), p.ID)
+	if err != nil || len(clips) != 1 {
+		t.Fatalf("ListClips = %d, %v", len(clips), err)
+	}
+	c := clips[0]
+	if err := os.WriteFile(e.layout.Clip(p.ID, c.ID), []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/projects/" + itoa(p.ID) + "/clips/" + itoa(c.ID) + "/media?rev="
+	for _, site := range []string{"cross-site", "same-site"} {
+		rec := e.doWithHeaders(t, http.MethodGet, path+itoa(c.MediaRevision), "", map[string]string{"Sec-Fetch-Site": site})
+		wantStatus(t, rec, http.StatusForbidden)
+	}
+	same := map[string]string{"Sec-Fetch-Site": "same-origin"}
+	rec := e.doWithHeaders(t, http.MethodGet, path+itoa(c.MediaRevision), "", same)
+	wantStatus(t, rec, http.StatusOK)
+	if rec.Body.String() != "video" {
+		t.Fatalf("isi media = %q", rec.Body)
+	}
+	wantStatus(t, e.doWithHeaders(t, http.MethodGet, path+"x", "", same), http.StatusBadRequest)
+	wantStatus(t, e.doWithHeaders(t, http.MethodGet, path+itoa(c.MediaRevision+1), "", same), http.StatusConflict)
 }

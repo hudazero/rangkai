@@ -2,11 +2,13 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"time"
 
@@ -61,15 +63,117 @@ func (s *server) handleDraftCuts(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, cuts)
 }
 
+type draftRankRequest struct {
+	Drafts      []store.DraftRef `json:"drafts"`
+	CheckVisual bool             `json:"check_visual"`
+}
+
+type draftRankResult struct {
+	Running bool `json:"running"`
+	draftRankRequest
+	Ranks   []score.DraftRank `json:"ranks"`
+	ClipIDs []int64           `json:"clip_ids"`
+}
+
+type draftRun struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+var (
+	errDraftSources = errors.New("Bahan draf berubah selama penilaian. Periksa lalu nilai ulang.")
+	errDraftVision  = errors.New("Analisis visual klip pada draf ini masih berjalan. Nilai lagi setelah selesai.")
+)
+
+func draftSources(clips []store.Clip) []store.Clip {
+	clips = slices.Clone(clips)
+	for i := range clips {
+		clips[i].VisionVersion, clips[i].VisionJSON = "", ""
+	}
+	return clips
+}
+
+const similarWait = 300 * time.Millisecond
+
+func (s *server) similarClips(ctx context.Context, id int64, clips []store.Clip) []score.Likeness {
+	var looks [][2]int64
+	if s.Dedup != nil {
+		looks = s.Dedup.Looks(ctx, id, clips)
+	}
+	return score.Similar(clips, s.ScoreVersion, looks)
+}
+
+func (s *server) rankDrafts(ctx context.Context, id int64, req draftRankRequest, ranker score.DraftRanker) (draftRankResult, error) {
+	out := draftRankResult{draftRankRequest: req}
+	p, err := s.Store.GetProject(ctx, id)
+	if err != nil {
+		return out, err
+	}
+	drafts, err := s.Store.RankingDrafts(ctx, id, req.Drafts)
+	if err != nil {
+		return out, err
+	}
+	clips, err := s.Store.DraftClips(ctx, id, drafts)
+	if err != nil {
+		return out, err
+	}
+	if ranker != nil && s.ScoreVersion != "" {
+		if err := s.Store.SetDraftAI(ctx, id); err != nil {
+			return out, err
+		}
+		if _, vision := s.clipReviews(clips); len(vision.Waiting) > 0 {
+			s.Worker.Wake()
+			return out, errDraftVision
+		}
+	}
+	current := func() error {
+		if _, err := s.Store.RankingDrafts(ctx, id, req.Drafts); err != nil {
+			return err
+		}
+		sources, err := s.Store.DraftClips(ctx, id, drafts)
+		if err == nil && !reflect.DeepEqual(draftSources(sources), draftSources(clips)) {
+			err = errDraftSources
+		}
+		return err
+	}
+	judge := score.DraftJudge{Ranker: ranker, Cache: score.StoredRanks{Store: s.Store, Project: id, Log: s.Log}, FPS: p.FPS, Version: s.ScoreVersion}
+	ranks, err := judge.RankDrafts(ctx, drafts, clips)
+	if err == nil {
+		err = current()
+	}
+	if err != nil {
+		return out, err
+	}
+	if _, ok := s.DraftRanker.(score.JoinReviewer); req.CheckVisual && ok {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			deadline = time.Now().Add(time.Minute)
+		}
+		check, cancel := context.WithDeadline(ctx, deadline.Add(-5*time.Second))
+		judge.ReviewJoins(check, s.Tools, drafts, clips, ranks, func(clipID int64) string { return s.Layout.Clip(id, clipID) })
+		cancel()
+		if err := current(); err != nil {
+			return out, err
+		}
+	} else if req.CheckVisual {
+		for i := range ranks {
+			ranks[i].Warnings = append(ranks[i].Warnings, "Model tidak mendukung pemeriksaan gambar")
+		}
+	}
+	score.NewTwins(p.FPS, clips, s.similarClips(ctx, id, clips)).Note(ranks, drafts)
+	out.Ranks = ranks
+	for _, c := range clips {
+		out.ClipIDs = append(out.ClipIDs, c.ID)
+	}
+	return out, nil
+}
+
 func (s *server) handleRankDrafts(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.pathID(w, r)
 	if !ok {
 		return
 	}
-	var req struct {
-		Drafts      []store.DraftRef `json:"drafts"`
-		CheckVisual bool             `json:"check_visual"`
-	}
+	var req draftRankRequest
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
@@ -81,91 +185,86 @@ func (s *server) handleRankDrafts(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusServiceUnavailable, "Model AI belum tersedia.")
 		return
 	}
-	if _, running := s.draftRanking.LoadOrStore(id, true); running {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Minute)
+	defer cancel()
+	run := &draftRun{cancel: cancel, done: make(chan struct{})}
+	if _, running := s.draftRanking.LoadOrStore(id, run); running {
 		s.writeError(w, http.StatusConflict, "Ranking draf proyek ini masih berjalan.")
 		return
 	}
+	defer close(run.done)
 	defer s.draftRanking.Delete(id)
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
-	defer cancel()
-	p, err := s.Store.GetProject(ctx, id)
-	if err != nil {
-		s.writeDraftError(w, err)
-		return
-	}
-	drafts, err := s.Store.RankingDrafts(ctx, id, req.Drafts)
-	if err != nil {
-		s.writeDraftError(w, err)
-		return
-	}
-	clips, err := s.Store.DraftClips(ctx, id, drafts)
-	if err != nil {
-		s.writeDraftError(w, err)
-		return
-	}
-	ranks, err := score.RankDrafts(ctx, s.DraftRanker, drafts, clips, p.FPS, s.ScoreVersion)
+	out, err := s.rankDrafts(ctx, id, req, s.DraftRanker)
 	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		s.writeError(w, http.StatusConflict, "Penilaian dibatalkan.")
 	case ctx.Err() != nil:
-		if r.Context().Err() == nil {
-			s.writeError(w, http.StatusGatewayTimeout, "Waktu penilaian habis. Coba lebih sedikit draf.")
-		}
-		return
+		s.writeError(w, http.StatusGatewayTimeout, "Waktu penilaian habis. Coba lebih sedikit draf.")
+	case errors.Is(err, errDraftSources), errors.Is(err, errDraftVision):
+		s.writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, score.ErrDraftBudget):
 		s.writeError(w, http.StatusBadRequest, err.Error())
-		return
 	case errors.Is(err, ai.ErrBadAnswer):
 		s.writeError(w, http.StatusBadGateway, "Jawaban AI belum valid. Ranking tidak diterapkan.")
-		return
 	case errors.Is(err, score.ErrDraftAI):
 		s.writeError(w, http.StatusBadGateway, "Layanan AI belum berhasil menilai draf. Coba lagi nanti.")
-		return
 	case err != nil:
+		s.writeDraftError(w, err)
+	default:
+		raw, err := json.Marshal(req)
+		if err == nil {
+			err = s.Store.SetLastDraftRank(ctx, id, string(raw))
+		}
+		if err != nil {
+			s.Log.Warn("gagal menyimpan pilihan ranking draf", "proyek", id, "err", err)
+		}
+		s.writeJSON(w, http.StatusOK, out)
+	}
+}
+
+func (s *server) handleLastDraftRank(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.pathID(w, r)
+	if !ok {
+		return
+	}
+	raw, err := s.Store.LastDraftRank(r.Context(), id)
+	if err != nil {
 		s.writeDraftError(w, err)
 		return
 	}
-	current := func() bool {
-		if r.Context().Err() != nil {
-			return false
-		}
-		if _, err := s.Store.RankingDrafts(ctx, id, req.Drafts); err != nil {
+	var out draftRankResult
+	var req draftRankRequest
+	if _, out.Running = s.draftRanking.Load(id); !out.Running && raw != "" && json.Unmarshal([]byte(raw), &req) == nil {
+		saved, err := s.rankDrafts(r.Context(), id, req, nil)
+		switch {
+		case err == nil:
+			out = saved
+		case errors.Is(err, errDraftSources), errors.Is(err, score.ErrDraftUncached), errors.Is(err, score.ErrDraftBudget),
+			errors.Is(err, store.ErrDraftConflict), errors.Is(err, store.ErrDraftMedia),
+			errors.Is(err, store.ErrDraftInvalid), errors.Is(err, store.ErrDraftTranscript):
+		default:
 			s.writeDraftError(w, err)
-			return false
+			return
 		}
-		sources, err := s.Store.DraftClips(ctx, id, drafts)
-		if err != nil {
-			s.writeDraftError(w, err)
-			return false
-		}
-		if !reflect.DeepEqual(sources, clips) {
-			s.writeError(w, http.StatusConflict, "Bahan draf berubah selama penilaian. Periksa lalu nilai ulang.")
-			return false
-		}
-		return true
 	}
-	if !current() {
+	s.writeJSON(w, http.StatusOK, out)
+}
+
+func (s *server) handleCancelDraftRank(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.pathID(w, r)
+	if !ok {
 		return
 	}
-	if req.CheckVisual {
-		reviewer, ok := s.DraftRanker.(score.JoinReviewer)
-		if ok {
-			deadline, _ := ctx.Deadline()
-			check, cancelCheck := context.WithDeadline(ctx, deadline.Add(-5*time.Second))
-			score.ReviewDraftJoins(check, reviewer, s.Tools, drafts, ranks, p.FPS, func(clipID int64) string { return s.Layout.Clip(id, clipID) })
-			cancelCheck()
-			if !current() {
-				return
-			}
-		} else {
-			for i := range ranks {
-				ranks[i].Warnings = append(ranks[i].Warnings, "Model tidak mendukung pemeriksaan gambar")
-			}
+	if run, ok := s.draftRanking.Load(id); ok {
+		run := run.(*draftRun)
+		run.cancel()
+		select {
+		case <-run.done:
+		case <-r.Context().Done():
+			return
 		}
 	}
-	ids := make([]int64, len(clips))
-	for i, c := range clips {
-		ids[i] = c.ID
-	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"ranks": ranks, "clip_ids": ids})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) handleGetDraft(w http.ResponseWriter, r *http.Request) {
@@ -215,7 +314,35 @@ func (s *server) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 		s.writeDraftError(w, err)
 		return
 	}
+	s.Worker.Wake()
 	s.writeJSON(w, status, d)
+}
+
+func (s *server) handleAnalyzeDrafts(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.pathID(w, r)
+	if !ok {
+		return
+	}
+	if !s.LLMEnabled || s.ScoreVersion == "" {
+		s.writeError(w, http.StatusServiceUnavailable, "Model AI belum tersedia.")
+		return
+	}
+	if err := s.Store.SetDraftAI(r.Context(), id); err != nil {
+		s.writeStoreError(w, err, "Proyek tidak ditemukan.")
+		return
+	}
+	clips, err := s.Store.ListClips(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, err, "")
+		return
+	}
+	ids := make([]int64, len(clips))
+	for i, c := range clips {
+		ids[i] = c.ID
+	}
+	s.Worker.RetryVision(ids...)
+	_, vision := s.clipReviews(clips)
+	s.writeJSON(w, http.StatusOK, vision)
 }
 
 func (s *server) handleDeleteDraft(w http.ResponseWriter, r *http.Request) {
@@ -271,6 +398,18 @@ func (s *server) handleRenderDraft(w http.ResponseWriter, r *http.Request) {
 		s.Worker.Wake()
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"label": label, "queued": queued})
+}
+
+// crossSiteFetch melaporkan apakah browser menandai request ini berasal dari
+// situs lain (Sec-Fetch-Site cross-site atau same-site). Request tanpa
+// header ini (curl, browser lama) dan dari UI sendiri (same-origin, none)
+// tidak dianggap lintas situs.
+func crossSiteFetch(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "cross-site", "same-site":
+		return true
+	}
+	return false
 }
 
 func (s *server) handleDraftMedia(w http.ResponseWriter, r *http.Request) {

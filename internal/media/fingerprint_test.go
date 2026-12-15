@@ -230,3 +230,26 @@ func footageStats(a, b Fingerprint) (mean, p90 float64, lag int) {
 	}
 	return mean, p90, lag
 }
+
+func TestSimilarLook(t *testing.T) {
+	orig := synthFootage(1, 0, 40, true, 0, 0)
+	for name, tc := range map[string]struct {
+		other Fingerprint
+		want  bool
+	}{
+		"rekaman sama":        {orig, true},
+		"lebih terang":        {synthFootage(1, 0, 40, true, 12, 4), true},
+		"suara lain":          {synthFootage(1, 0, 40, false, 0, 2), true},
+		"mulai lebih lambat":  {synthFootage(1, 3, 40, true, 0, 0), true},
+		"rekaman lain":        {synthFootage(1.7, 0, 40, true, 0, 0), false},
+		"sidik jari kosong":   {Fingerprint{}, false},
+		"gambar polos berisi": {newFingerprint([][]byte{make([]byte, fpFrameBytes)}, nil), false},
+	} {
+		if got := SimilarLook(orig, tc.other); got != tc.want {
+			t.Errorf("%s = %v, ingin %v", name, got, tc.want)
+		}
+		if got := SimilarLook(tc.other, orig); got != tc.want {
+			t.Errorf("%s dibalik = %v, ingin %v", name, got, tc.want)
+		}
+	}
+}

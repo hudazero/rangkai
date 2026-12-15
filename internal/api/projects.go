@@ -13,6 +13,7 @@ import (
 	"rangkai/internal/combo"
 	"rangkai/internal/score"
 	"rangkai/internal/store"
+	"rangkai/internal/subtitle"
 )
 
 // outputJSON menambahkan nama file unduhan, tanda usang, dan penilaian AI
@@ -144,16 +145,31 @@ func (s *server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 	combos, comboTotal := comboView(clips, outputs, sum)
 	queuedCount, queuedNext := store.QueueStatus(outputs)
 	var reviews map[int64]score.Review
+	var vision *visionProgress
+	if s.ScoreVersion != "" && (arranged || project.DraftAIAt != nil) {
+		reviews, vision = s.clipReviews(clips)
+	}
 	if sum != nil {
 		reviews = sum.Reviews
+	}
+	captions := make(map[int64][]subtitle.Segment)
+	for _, c := range clips {
+		if lines := c.Captions(); len(lines) > 0 {
+			captions[c.ID] = lines
+		}
 	}
 	limit := 0
 	if s.LLMEnabled && s.DraftRanker != nil {
 		limit = ai.MaxRankCandidates
 	}
+	looksCtx, cancel := context.WithTimeout(ctx, similarWait)
+	similar := s.similarClips(looksCtx, id, clips)
+	cancel()
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"project":          project,
 		"clips":            clips,
+		"captions":         captions,
+		"similar":          similar,
 		"drafts":           drafts,
 		"draft_rank_limit": limit,
 		"outputs":          res,
@@ -169,9 +185,42 @@ func (s *server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 		"arranged":         arranged,
 		"ai_progress":      aiProgress(sum),
 		"ai_reviews":       reviews,
+		"ai_vision":        vision,
 		"queued_count":     queuedCount,
 		"queued_next":      queuedNext,
 	})
+}
+
+type visionProgress struct {
+	Done    int     `json:"done"`
+	Total   int     `json:"total"`
+	Failed  int     `json:"failed"`
+	Off     bool    `json:"off"`
+	Waiting []int64 `json:"waiting"`
+}
+
+func (s *server) clipReviews(clips []store.Clip) (map[int64]score.Review, *visionProgress) {
+	reviews := map[int64]score.Review{}
+	p := visionProgress{Off: s.Worker.VisionOff(), Waiting: []int64{}}
+	for _, c := range clips {
+		if c.Status != store.ClipReady || !score.Planned(c) || c.DurationSec <= 0 {
+			continue
+		}
+		p.Total++
+		if v, ok := score.Visual(c, s.ScoreVersion); ok {
+			reviews[c.ID] = v.Review(c)
+			p.Done++
+			continue
+		}
+		pending, failed := s.Worker.VisionState(c.ID, c.MediaRevision)
+		if pending {
+			p.Waiting = append(p.Waiting, c.ID)
+		}
+		if failed {
+			p.Failed++
+		}
+	}
+	return reviews, &p
 }
 
 // handleArrange menandai proyek sudah disusun ("Susun kombinasi"): sejak
@@ -246,16 +295,15 @@ type renderRequest struct {
 	// Subtitles membakar transkrip setiap klip ke video. Output yang sudah
 	// jadi dengan pilihan berbeda dirender ulang.
 	Subtitles bool `json:"subtitles"`
-	// ComboKeys memilih kombinasi yang dirender. Absen atau null berarti
-	// semua kombinasi; array kosong ditolak (tidak pernah berarti semua).
-	ComboKeys *[]string `json:"combo_keys"`
+	// ComboKeys memilih kombinasi yang dirender dan wajib berisi. Absen,
+	// null, atau array kosong ditolak (tidak pernah berarti semua).
+	ComboKeys []string `json:"combo_keys"`
 }
 
-// handleRender membuat output untuk kombinasi klip yang siap: semua
-// kombinasi, atau hanya yang dipilih lewat combo_keys. Body boleh kosong
-// (semua kombinasi, tanpa subtitle). Output kombinasi berlaku yang tidak
-// dipilih tidak disentuh. Pemeriksaan dan penulisannya ada di
-// RenderService, yang juga dipakai asisten AI.
+// handleRender membuat output untuk kombinasi klip siap yang dipilih lewat
+// combo_keys. Output kombinasi berlaku yang tidak dipilih tidak disentuh.
+// Pemeriksaan dan penulisannya ada di RenderService, yang juga dipakai
+// asisten AI.
 func (s *server) handleRender(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.pathID(w, r)
 	if !ok {
@@ -270,14 +318,7 @@ func (s *server) handleRender(w http.ResponseWriter, r *http.Request) {
 			"Subtitle otomatis butuh transkrip: isi RANGKAI_STT_MODEL di .env, lalu jalankan ulang server.")
 		return
 	}
-	rreq := agent.RenderRequest{Subtitles: req.Subtitles}
-	if req.ComboKeys == nil {
-		rreq.All = true
-	} else {
-		// Array kosong tetap ditolak RenderCombos (tidak pernah berarti semua).
-		rreq.Keys = *req.ComboKeys
-	}
-	run, err := s.render.render(r.Context(), id, rreq)
+	run, err := s.render.render(r.Context(), id, agent.RenderRequest{Keys: req.ComboKeys, Subtitles: req.Subtitles})
 	var re *renderErr
 	if errors.As(err, &re) {
 		s.writeError(w, re.status, re.msg)
@@ -298,29 +339,6 @@ func (s *server) handleRender(w http.ResponseWriter, r *http.Request) {
 		"removed":          run.out.Removed,
 		"kept_stale":       run.out.KeptStale,
 	})
-}
-
-// renderOrder adalah urutan render mode "semua": urutan saran AI (sum.Order)
-// bila AI hidup dan sum.Order memuat tepat kombinasi yang sama, selain itu
-// urutan combo.Generate.
-func renderOrder(combos []combo.Combo, sum *score.Summary) []string {
-	gen := make([]string, len(combos))
-	set := make(map[string]bool, len(combos))
-	for i, c := range combos {
-		gen[i] = c.Key()
-		set[gen[i]] = true
-	}
-	if sum == nil || len(sum.Order) != len(combos) {
-		return gen
-	}
-	ordered := make([]string, 0, len(combos))
-	for _, ref := range sum.Order {
-		if !set[ref.Key] {
-			return gen
-		}
-		ordered = append(ordered, ref.Key)
-	}
-	return ordered
 }
 
 func itemID(it *combo.Item) *int64 {

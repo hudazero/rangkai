@@ -65,6 +65,17 @@ func Chunk(segs []Segment, maxChars int, duration float64) []Segment {
 	return mergeShort(out, maxChars)
 }
 
+func Captions(segs []Segment, duration float64) []Segment {
+	lines := Chunk(segs, MaxChunkChars, duration)
+	out := lines[:0]
+	for _, l := range lines {
+		if l.Text = assText(l.Text); l.Text != "" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 // splitText memecah teks menjadi potongan ≤ maxChars karakter tanpa
 // memotong kata. Kata yang lebih panjang dari maxChars tetap utuh.
 func splitText(text string, maxChars int) []string {

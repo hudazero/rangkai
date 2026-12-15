@@ -1794,3 +1794,51 @@ func TestScoreOnlyArrangedProjects(t *testing.T) {
 		t.Error("pasangan proyek lama dengan output belum dinilai")
 	}
 }
+
+type fakeDescriber struct{}
+
+func (fakeDescriber) DescribeClip(context.Context, []byte, []float64) (ai.Visual, error) {
+	return ai.Visual{}, nil
+}
+
+func TestVisionRetry(t *testing.T) {
+	e := newScoreEnv(t)
+	e.w.describer = fakeDescriber{}
+	want := func(id int64, pending, failed bool) {
+		t.Helper()
+		if p, f := e.w.VisionState(id, 1); p != pending || f != failed {
+			t.Fatalf("VisionState(%d) = %v, %v; ingin %v, %v", id, p, f, pending, failed)
+		}
+	}
+	want(1, true, false)
+	e.w.skipVision(visionJob{id: 1, revision: 1}, false)
+	want(1, false, true)
+	want(2, true, false)
+	e.w.RetryVision(1)
+	want(1, true, false)
+	for id := range int64(maxVisionRejects) {
+		e.w.skipVision(visionJob{id: id + 1, revision: 1}, true)
+	}
+	if !e.w.VisionOff() {
+		t.Fatal("model yang terus menolak gambar harus dihentikan")
+	}
+	want(9, false, false)
+	e.w.RetryVision(1)
+	if e.w.VisionOff() {
+		t.Fatal("permintaan ulang harus mencoba model lagi")
+	}
+	e.w.skipVision(visionJob{id: 1, revision: 1}, true)
+	if !e.w.VisionOff() {
+		t.Fatal("satu penolakan setelah dicoba ulang harus menghentikan model")
+	}
+}
+
+func TestVisionLimitPause(t *testing.T) {
+	e := newScoreEnv(t)
+	for i, later := range []bool{false, true} {
+		e.w.visionFailed(visionJob{id: 1, revision: 1}, &ai.APIError{Status: 429, Message: "rate limited"})
+		if scoring := time.Unix(0, e.w.scorePause.Load()); e.w.visionRetry.After(scoring) != later {
+			t.Errorf("batas ke-%d: analisis visual dicoba lagi %v, penilaian %v", i+1, e.w.visionRetry, scoring)
+		}
+	}
+}

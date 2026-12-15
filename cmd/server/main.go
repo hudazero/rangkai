@@ -74,9 +74,9 @@ func run(log *slog.Logger) error {
 		log.Info("upload yang terputus dibuang", "jumlah", len(broken))
 	}
 
-	// Folder proyek yang sudah dihapus tetapi tertinggal di disk (file masih
-	// dibuka saat dihapus, atau pratinjau yang menulis ulang ke foldernya)
-	// dibersihkan sebelum worker dan server berjalan.
+	// Folder proyek yang sudah dihapus tetapi tertinggal di disk (misalnya
+	// karena file masih dibuka saat dihapus) dibersihkan sebelum worker dan
+	// server berjalan.
 	if n, err := layout.RemoveOrphanProjects(func(id int64) (bool, error) {
 		return st.ProjectDeleted(ctx, id)
 	}); err != nil {
@@ -86,8 +86,8 @@ func run(log *slog.Logger) error {
 	}
 
 	// Sisa file sementara yang terpotong (.tmp, daftar concat) dari
-	// normalisasi, render, dan pratinjau dibuang sebelum worker berjalan dan
-	// server menerima permintaan pratinjau.
+	// normalisasi dan render, serta cache pratinjau versi lama, dibuang
+	// sebelum worker berjalan.
 	if n, err := layout.RemoveTemps(); err != nil {
 		log.Warn("gagal membersihkan file sementara", "terhapus", n, "err", err)
 	} else if n > 0 {
@@ -193,6 +193,9 @@ func run(log *slog.Logger) error {
 			Layout:       layout,
 			Queue:        w,
 			Renderer:     rs,
+			Looks:        checker,
+			DraftRanker:  aiClient,
+			Tools:        tools,
 			ScoreVersion: scoreVersion,
 			RankVersion:  rankVersion,
 			STTEnabled:   aiClient.STTEnabled(),

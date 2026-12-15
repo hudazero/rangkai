@@ -35,11 +35,15 @@ type Queue interface {
 	// ScorePaused mengembalikan alasan penilaian AI dijeda, atau "" bila
 	// berjalan atau penilaian AI mati.
 	ScorePaused() string
+	VisionState(id, revision int64) (pending, failed bool)
+	VisionOff() bool
+	RetryVision(ids ...int64)
 }
 
 // DuplicateChecker menghitung ulang tanda klip duplikat satu proyek.
 type DuplicateChecker interface {
 	Recheck(ctx context.Context, projectID int64) error
+	Looks(ctx context.Context, projectID int64, clips []store.Clip) [][2]int64
 }
 
 // Deps adalah dependensi yang dibutuhkan handler.
@@ -83,7 +87,6 @@ type Deps struct {
 
 type server struct {
 	Deps
-	previews     *previewBuilder
 	render       *RenderService
 	draftRanking sync.Map
 
@@ -113,7 +116,6 @@ func newServer(d Deps) *server {
 	}
 	return &server{
 		Deps:         d,
-		previews:     newPreviewBuilder(d.Tools.Preview),
 		render:       rs,
 		sseByProject: map[int64]int{},
 	}
@@ -130,15 +132,16 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("POST /api/projects/{id}/clips", s.handleUploadClips)
 	mux.HandleFunc("GET /api/projects/{id}/clips/{clip}/media", s.handleDraftMedia)
 	mux.HandleFunc("POST /api/projects/{id}/drafts", s.handleSaveDraft)
+	mux.HandleFunc("POST /api/projects/{id}/drafts/analyze", s.handleAnalyzeDrafts)
 	mux.HandleFunc("POST /api/projects/{id}/drafts/cuts", s.handleDraftCuts)
 	mux.HandleFunc("POST /api/projects/{id}/drafts/rank", s.handleRankDrafts)
+	mux.HandleFunc("GET /api/projects/{id}/drafts/rank", s.handleLastDraftRank)
+	mux.HandleFunc("DELETE /api/projects/{id}/drafts/rank", s.handleCancelDraftRank)
 	mux.HandleFunc("GET /api/projects/{id}/drafts/{draft}", s.handleGetDraft)
 	mux.HandleFunc("PUT /api/projects/{id}/drafts/{draft}", s.handleSaveDraft)
 	mux.HandleFunc("DELETE /api/projects/{id}/drafts/{draft}", s.handleDeleteDraft)
 	mux.HandleFunc("POST /api/projects/{id}/drafts/{draft}/render", s.handleRenderDraft)
 	mux.HandleFunc("POST /api/projects/{id}/arrange", s.handleArrange)
-	mux.HandleFunc("GET /api/projects/{id}/preview", s.handlePreview)
-	mux.HandleFunc("GET /api/projects/{id}/preview.vtt", s.handlePreviewVTT)
 	mux.HandleFunc("POST /api/projects/{id}/render", s.handleRender)
 	mux.HandleFunc("POST /api/projects/{id}/picks", s.handleSetPicks)
 	mux.HandleFunc("GET /api/projects/{id}/download.zip", s.handleDownloadZip)

@@ -3,12 +3,15 @@ package score
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"rangkai/internal/ai"
 	"rangkai/internal/store"
@@ -17,9 +20,59 @@ import (
 
 var ErrDraftBudget = errors.New("Bahan penilaian terlalu panjang. Pilih lebih sedikit draf atau pendekkan rentangnya.")
 var ErrDraftAI = errors.New("penilaian draf gagal")
+var ErrDraftUncached = errors.New("penilaian draf belum tersimpan")
+
+const (
+	minDraftEvidence = 40
+	maxArcIssues     = 3
+	visualArcWeight  = 25
+	brokenArcScore   = 50
+)
 
 type DraftRanker interface {
 	RankDrafts(context.Context, string) ([]ai.DraftGrade, error)
+}
+
+type DraftCache interface {
+	Get(ctx context.Context, key string) (string, bool)
+	Put(ctx context.Context, key, value string)
+}
+
+type StoredRanks struct {
+	Store   *store.Store
+	Project int64
+	Log     *slog.Logger
+}
+
+func (s StoredRanks) Get(ctx context.Context, key string) (string, bool) {
+	raw, found, err := s.Store.FindDraftRank(ctx, s.Project, key)
+	if err != nil && ctx.Err() == nil {
+		s.Log.Warn("gagal membaca penilaian draf tersimpan", "proyek", s.Project, "err", err)
+	}
+	return raw, found
+}
+
+func (s StoredRanks) Put(ctx context.Context, key, value string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.Store.SaveDraftRank(ctx, s.Project, key, value); err != nil {
+		s.Log.Warn("gagal menyimpan penilaian draf", "proyek", s.Project, "err", err)
+	}
+}
+
+type DraftJudge struct {
+	Ranker  DraftRanker
+	Cache   DraftCache
+	FPS     int
+	Version string
+}
+
+func draftKey(version string, input any) (string, error) {
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(version+"\x00"+string(raw)))), nil
 }
 
 type DraftRank struct {
@@ -28,10 +81,36 @@ type DraftRank struct {
 	JoinCount     int            `json:"join_count,omitempty"`
 	VisualUpdated bool           `json:"visual_updated,omitempty"`
 	Score         *int           `json:"score"`
+	Evidence      int            `json:"evidence"`
+	Provisional   bool           `json:"provisional,omitempty"`
 	Aspects       map[string]int `json:"aspects,omitempty"`
 	Reason        string         `json:"reason"`
 	Review        int            `json:"review_segment,omitempty"`
 	Warnings      []string       `json:"warnings,omitempty"`
+	Arc           *DraftArc      `json:"arc,omitempty"`
+
+	local      int
+	coverage   float64
+	applicable map[string]bool
+}
+
+type ArcIssue struct {
+	Issue
+	Segment int    `json:"segment"`
+	Other   int    `json:"other_segment,omitempty"`
+	Visual  bool   `json:"visual,omitempty"`
+	Reason  string `json:"reason"`
+}
+
+type DraftArc struct {
+	Summary string     `json:"summary,omitempty"`
+	Promise string     `json:"promise,omitempty"`
+	Body    string     `json:"body,omitempty"`
+	CTA     string     `json:"cta,omitempty"`
+	Issues  []ArcIssue `json:"issues,omitempty"`
+
+	penalty int
+	broken  bool
 }
 
 type timedText struct {
@@ -61,6 +140,11 @@ type draftScene struct {
 	Partial            bool             `json:"transkrip_kena_batas,omitempty"`
 	Titles             []timedText      `json:"teks,omitempty"`
 	Images             []draftImage     `json:"gambar,omitempty"`
+	Context            string           `json:"gambaran_klip,omitempty"`
+
+	silent   bool
+	unheard  bool
+	coverage float64
 }
 
 type draftStory struct {
@@ -86,6 +170,7 @@ func (s *draftScene) images(v ClipVision, cut store.DraftCut, offset int, layer 
 		return !coveredByVideo(overlays, frame-cut.InFrame)
 	}
 	at := func(t float64) float64 { return math.Round((t+float64(offset-cut.InFrame)/float64(fps))*1000) / 1000 }
+	described := false
 	for _, sample := range v.Samples {
 		if sample.Frame < 1 || sample.Frame > len(v.Times) {
 			continue
@@ -93,8 +178,9 @@ func (s *draftScene) images(v ClipVision, cut store.DraftCut, offset int, layer 
 		t := v.Times[sample.Frame-1]
 		if visible(t) {
 			image := draftImage{At: at(t), Layer: layer, Status: sample.Status, Box: sample.Box, Expression: sample.Expression}
-			if sample.Status == "terlihat" {
+			if sample.Status == "terlihat" && !described {
 				image.Description = v.Product
+				described = true
 			}
 			s.Images = append(s.Images, image)
 		}
@@ -120,17 +206,29 @@ func sceneEvidence(seg store.DraftSegment, at, fps int, c store.Clip, visual fun
 		s.Transition = t.Type
 		s.TransitionDuration = seconds(t.Frames)
 	}
-	if seg.Volume > 0 && c.HasAudio && c.TranscriptStatus == store.TranscriptDone {
+	done := c.TranscriptStatus == store.TranscriptDone
+	s.silent = seg.Volume == 0 || !c.HasAudio || c.TranscriptStatus == store.TranscriptSkipped || done && len(c.TranscriptSegments) == 0
+	s.unheard = !s.silent && !done
+	whole, cut := 0.0, 0.0
+	if !s.silent && done {
 		start, end := float64(seg.InFrame)/float64(fps), float64(seg.OutFrame)/float64(fps)
+		slack := max(0.1, 1/float64(fps))
 		for _, line := range c.TranscriptSegments {
-			if line.End <= start || line.Start >= end || strings.TrimSpace(line.Text) == "" {
+			lineEnd := line.End
+			if c.DurationSec > 0 {
+				lineEnd = min(lineEnd, c.DurationSec)
+			}
+			from, to := max(line.Start, start), min(lineEnd, end)
+			if to <= from || strings.TrimSpace(line.Text) == "" || to-from <= slack && lineEnd-line.Start > slack {
 				continue
 			}
-			if line.Start < start || line.End > end {
+			if line.Start < start-slack || lineEnd > end+slack {
 				s.Partial = true
+				cut += to - from
 				continue
 			}
-			s.Speech = append(s.Speech, timedText{math.Round((line.Start-start)*1000) / 1000, math.Round((line.End-start)*1000) / 1000, line.Text})
+			whole += to - from
+			s.Speech = append(s.Speech, timedText{math.Round((from-start)*1000) / 1000, math.Round((to-start)*1000) / 1000, line.Text})
 		}
 	}
 	s.images(visual(c.ID), seg.DraftCut, 0, "utama", seg.Layers, fps)
@@ -142,7 +240,42 @@ func sceneEvidence(seg store.DraftSegment, at, fps int, c store.Clip, visual fun
 		}
 	}
 	slices.SortStableFunc(s.Images, func(a, b draftImage) int { return cmp.Compare(a.At, b.At) })
+	if !s.described() {
+		source := seg.ClipID
+		for _, l := range seg.Layers {
+			if coveredByVideo([]store.DraftLayer{l}, seg.Frames()/2) {
+				source = l.ClipID
+			}
+		}
+		s.Context = visual(source).outline()
+	}
+	switch {
+	case s.described():
+		s.coverage = 1
+	case len(s.Images) > 0 || s.Context != "":
+		s.coverage = 0.35
+	}
+	if !s.silent {
+		speech := 0.0
+		if done {
+			speech = 1
+			if cut > 0 {
+				speech = whole / (whole + cut)
+			}
+		}
+		s.coverage = 0.6*speech + 0.4*s.coverage
+	}
 	return s
+}
+
+func (v ClipVision) outline() string {
+	var parts []string
+	for _, field := range [][2]string{{"produk", v.Product}, {"talent", v.Talent}, {"aksi", v.Action}, {"latar", v.Setting}} {
+		if field[1] != "" {
+			parts = append(parts, field[0]+" "+field[1])
+		}
+	}
+	return strings.Join(parts, " · ")
 }
 
 var draftWeights = map[string]int{"hook": 20, "cerita": 20, "visual": 15, "retensi": 15, "pesan": 10, "sinkron": 10, "cta": 5, "potongan": 5}
@@ -158,7 +291,7 @@ func (r *DraftRank) grade(g ai.DraftGrade, scenes []draftScene) error {
 	r.Aspects = map[string]int{}
 	visual, sync := false, false
 	for _, s := range scenes {
-		visual = visual || len(s.Images) > 0
+		visual = visual || len(s.Images) > 0 || s.Context != ""
 		for _, image := range s.Images {
 			if sync || image.Status != "terlihat" && image.Status != "absen" {
 				continue
@@ -187,27 +320,274 @@ func (r *DraftRank) grade(g ai.DraftGrade, scenes []draftScene) error {
 		}
 		r.Aspects[k] = *v
 	}
+	r.Arc = checkArc(g.Arc, scenes)
+	if r.Arc == nil {
+		r.Warnings = append(r.Warnings, "Alur cerita belum dinilai")
+	} else if len(r.Arc.Issues) > 0 {
+		if v, ok := r.Aspects["cerita"]; ok {
+			r.Aspects["cerita"] = min(v, 100-r.Arc.penalty)
+		}
+		if first := r.Arc.Issues[0]; r.Review == 0 {
+			r.Review = first.Segment
+			if first.QuoteA == "" {
+				r.Review--
+			}
+		}
+	}
 	r.calculateScore()
 	return nil
 }
 
+func arcCode(code string) (codeDef, bool) {
+	switch code {
+	case "cta_lepas":
+		return codeDef{title: "CTA tidak terhubung dengan isi", weight: 35, needB: true}, true
+	case "visual_putus":
+		return codeDef{}, false
+	}
+	def, ok := codes[code]
+	if code == "janji_tak_terjawab" {
+		def.title = "Janji atau pertanyaan belum dijawab"
+	}
+	return def, ok
+}
+
+func (s draftScene) described() bool {
+	return slices.ContainsFunc(s.Images, func(image draftImage) bool { return image.Description != "" })
+}
+
+func (s draftScene) gap() bool {
+	return s.unheard || s.Partial || len(s.Speech)+len(s.Titles) == 0 && !s.described()
+}
+
+func (s draftScene) source() (haystack, bool) {
+	var parts []string
+	for _, line := range slices.Concat(s.Speech, s.Titles) {
+		parts = append(parts, line.Text)
+	}
+	visual := len(parts) == 0
+	if visual {
+		for _, image := range s.Images {
+			parts = append(parts, image.Description)
+		}
+	}
+	return newHaystack(strings.Join(strings.Fields(strings.Join(parts, " ")), " ")), visual
+}
+
+func arcVerdict(s string, allowed ...string) string {
+	if s = canonCode(s); slices.Contains(allowed, s) {
+		return s
+	}
+	return ""
+}
+
+func checkArc(raw *ai.StoryArc, scenes []draftScene) *DraftArc {
+	if raw == nil {
+		return nil
+	}
+	n := len(scenes)
+	sources, visual := make([]haystack, n), make([]bool, n)
+	for i, s := range scenes {
+		sources[i], visual[i] = s.source()
+	}
+	arc := &DraftArc{
+		Summary: rankReason(raw.Summary),
+		Body:    arcVerdict(raw.Body, "menepati", "sebagian"),
+		CTA:     arcVerdict(raw.CTA, "nyambung", "lemah"),
+	}
+	if !visual[0] {
+		arc.Promise, _, _ = rankQuote(sources[0], raw.Promise)
+	}
+	used := map[string]bool{}
+	for _, item := range raw.Issues[:min(len(raw.Issues), maxIssues)] {
+		if len(arc.Issues) == maxArcIssues {
+			break
+		}
+		code := canonCode(item.Code)
+		def, ok := arcCode(code)
+		if !ok || used[code] || def.needA && (item.From < 1 || item.From >= n) || def.needB && (item.To < 2 || item.To > n) ||
+			def.needA && def.needB && item.From >= item.To {
+			continue
+		}
+		is := ArcIssue{Issue: Issue{Code: code}, Segment: item.To}
+		var quoteA, quoteB string
+		if def.needA {
+			is.Segment = item.From
+			is.Visual = visual[item.From-1]
+			if is.QuoteA, quoteA, ok = rankQuote(sources[item.From-1], item.QuoteA); !ok {
+				continue
+			}
+		}
+		if def.needB {
+			is.Visual = is.Visual || visual[item.To-1]
+			if is.QuoteB, quoteB, ok = rankQuote(sources[item.To-1], item.QuoteB); !ok {
+				continue
+			}
+		}
+		if def.distinct && quoteA == quoteB || is.Visual && code != "produk_beda" {
+			continue
+		}
+		if def.needA && def.needB {
+			is.Other = item.To
+			if code == "pengulangan" {
+				is.Segment, is.Other = item.To, item.From
+			}
+		}
+		var silentOn []draftScene
+		switch code {
+		case "janji_tak_terjawab":
+			silentOn = scenes[item.From:]
+		case "rujukan_hilang", "cta_lepas":
+			silentOn = scenes[:item.To-1]
+		}
+		if slices.ContainsFunc(silentOn, draftScene.gap) || code == "cta_lepas" && scenes[item.To-1].Role != store.SegmentCTA {
+			continue
+		}
+		switch {
+		case code == "janji_tak_terjawab" && item.From == 1:
+			arc.Promise, arc.Body = is.QuoteA, "meleset"
+		case code == "cta_lepas":
+			arc.CTA = "lepas"
+		}
+		weight := def.weight
+		if is.Visual {
+			weight = min(weight, visualArcWeight)
+		}
+		arc.penalty = min(arc.penalty+weight, 100)
+		arc.broken = arc.broken || def.heavy && !is.Visual
+		is.Reason = def.describe(is.Issue)
+		used[code] = true
+		arc.Issues = append(arc.Issues, is)
+	}
+	if arc.Promise == "" {
+		arc.Body = ""
+	}
+	if !slices.ContainsFunc(scenes[1:], func(s draftScene) bool { return s.Role == store.SegmentCTA }) {
+		arc.CTA = ""
+	}
+	if arc.Summary == "" && arc.Promise == "" && arc.CTA == "" && len(arc.Issues) == 0 {
+		return nil
+	}
+	return arc
+}
+
 func (r *DraftRank) calculateScore() {
-	sum, weight := 0, 0
-	for k, v := range r.Aspects {
-		sum += v * draftWeights[k]
-		weight += draftWeights[k]
+	sum, weight, total := 0, 0, 0
+	for k, w := range draftWeights {
+		v, graded := r.Aspects[k]
+		if graded {
+			sum += v * w
+			weight += w
+		}
+		if graded || r.applicable[k] {
+			total += w
+		}
 	}
-	if weight > 0 {
-		n := (sum + weight/2) / weight
-		r.Score = &n
+	r.Evidence = int(math.Round(100 * r.coverage * float64(weight) / float64(total)))
+	r.Provisional = weight == 0 || r.Evidence < minDraftEvidence
+	base := float64(sum+(total-weight)*r.local) / float64(total)
+	if !r.Provisional {
+		base = float64(sum) / float64(weight)
 	}
+	if r.Arc != nil && r.Arc.broken {
+		base = min(base, brokenArcScore)
+	}
+	n := int(math.Round(base * (40 + 0.6*float64(r.Evidence)) / 100))
+	r.Score = &n
 }
 
 func (s draftScene) hasEvidence() bool {
-	return len(s.Speech)+len(s.Images)+len(s.Titles) > 0
+	return len(s.Speech)+len(s.Images)+len(s.Titles) > 0 || s.Context != ""
 }
 
-func RankDrafts(ctx context.Context, ranker DraftRanker, drafts []store.Draft, clips []store.Clip, fps int, version string) ([]DraftRank, error) {
+func sortDraftRanks(ranks []DraftRank) {
+	slices.SortStableFunc(ranks, func(a, b DraftRank) int {
+		if a.Provisional != b.Provisional {
+			if a.Provisional {
+				return 1
+			}
+			return -1
+		}
+		return cmp.Or(descNil(a.Score, b.Score), cmp.Compare(b.Evidence, a.Evidence))
+	})
+}
+
+func localDraftScore(d store.Draft, byID map[int64]store.Clip, visual func(int64) ClipVision, fps int) int {
+	last := len(d.Segments) - 1
+	opening, closing := byID[d.Segments[0].ClipID], byID[d.Segments[last].ClipID]
+	points := 50
+	if opening.Segment == store.SegmentHook {
+		points += 10
+	}
+	if last > 0 && closing.Segment == store.SegmentCTA {
+		points += 10
+	}
+	if opening.BlackStart && d.Segments[0].InFrame == 0 {
+		points -= 15
+	}
+	if closing.FrozenEnd && d.Segments[last].OutFrame >= int(math.Round(closing.DurationSec*float64(fps))) {
+		points -= 10
+	}
+	frames, body, repeated := 0, false, false
+	creative, count := 0, 0
+	for i, seg := range d.Segments {
+		frames += seg.Advance()
+		body = body || byID[seg.ClipID].Segment == store.SegmentBody
+		for _, prev := range d.Segments[:i] {
+			repeated = repeated || prev.ClipID == seg.ClipID && prev.InFrame < seg.OutFrame && seg.InFrame < prev.OutFrame
+		}
+		if q := visual(seg.ClipID).Creative; q != nil {
+			creative += q.Appeal + q.Composition + q.Retention
+			count += 3
+			if i == 0 {
+				creative += q.Hook
+				count++
+			}
+		}
+	}
+	if body {
+		points += 5
+	}
+	if repeated {
+		points -= 10
+	}
+	if seconds := float64(frames) / float64(fps); seconds >= 6 && seconds <= 60 {
+		points += 10
+	} else {
+		points -= 10
+	}
+	points = min(max(points, 5), 70)
+	if count > 0 {
+		points = int(math.Round((float64(points) + 2*25*(float64(creative)/float64(count)-1)) / 3))
+	}
+	return points
+}
+
+func applyGrades(ranks []DraftRank, owners []int, stories []draftStory, grades []ai.DraftGrade) ([]DraftRank, error) {
+	if len(grades) != len(stories) {
+		return nil, ai.ErrBadAnswer
+	}
+	byIndex := make(map[int]ai.DraftGrade, len(grades))
+	for _, g := range grades {
+		byIndex[g.Index] = g
+	}
+	graded := slices.Clone(ranks)
+	for i, story := range stories {
+		g, ok := byIndex[story.Index]
+		if !ok {
+			return nil, ai.ErrBadAnswer
+		}
+		if err := graded[owners[i]].grade(g, story.Scenes); err != nil {
+			return nil, err
+		}
+	}
+	sortDraftRanks(graded)
+	return graded, nil
+}
+
+func (j DraftJudge) RankDrafts(ctx context.Context, drafts []store.Draft, clips []store.Clip) ([]DraftRank, error) {
+	fps := j.FPS
+	drafts = slices.SortedFunc(slices.Values(drafts), func(a, b store.Draft) int { return cmp.Compare(a.ID, b.ID) })
 	byID := make(map[int64]store.Clip, len(clips))
 	for _, c := range clips {
 		byID[c.ID] = c
@@ -217,13 +597,13 @@ func RankDrafts(ctx context.Context, ranker DraftRanker, drafts []store.Draft, c
 		if v, ok := cache[id]; ok {
 			return v
 		}
-		v, _ := Visual(byID[id], version)
+		v, _ := Visual(byID[id], j.Version)
 		cache[id] = v
 		return v
 	}
 	results := make([]DraftRank, len(drafts))
-	stories := []draftStory{}
-	const maxInputBytes = 64000
+	stories, owners := []draftStory{}, []int{}
+	const maxInputBytes = 96000
 	var input strings.Builder
 	input.WriteByte('[')
 	for i, d := range drafts {
@@ -235,22 +615,30 @@ func RankDrafts(ctx context.Context, ranker DraftRanker, drafts []store.Draft, c
 		}
 		r := &results[i]
 		r.DraftRef = store.DraftRef{ID: d.ID, Revision: d.Revision}
-		story := draftStory{Index: i + 1}
-		at := 0
+		r.local = localDraftScore(d, byID, visual, fps)
+		r.applicable = map[string]bool{"hook": true, "cerita": true, "visual": true, "retensi": true, "pesan": true, "potongan": len(d.Segments) > 1}
+		story := draftStory{Index: len(stories) + 1}
+		at, seconds := 0, 0.0
 		missingSpeech, missingVisual, partial, hasData := false, false, false, false
 		for j, seg := range d.Segments {
 			c := byID[seg.ClipID]
 			scene := sceneEvidence(seg, at, fps, c, visual)
-			missingSpeech = missingSpeech || seg.Volume > 0 && c.HasAudio && (c.TranscriptStatus != store.TranscriptDone || len(c.TranscriptSegments) == 0)
-			missingVisual = missingVisual || len(scene.Images) == 0
+			missingSpeech = missingSpeech || !scene.silent && c.TranscriptStatus != store.TranscriptDone
+			missingVisual = missingVisual || !scene.described()
 			if scene.Partial && !partial {
 				r.Review = j + 1
 				partial = true
 			}
 			hasData = hasData || scene.hasEvidence()
+			r.applicable["sinkron"] = r.applicable["sinkron"] || !scene.silent
+			r.applicable["cta"] = r.applicable["cta"] || c.Segment == store.SegmentCTA
+			r.coverage += scene.coverage * scene.Duration
+			seconds += scene.Duration
 			story.Scenes = append(story.Scenes, scene)
 			at += seg.Advance()
 		}
+		r.coverage /= seconds
+		r.calculateScore()
 		if missingSpeech {
 			r.Warnings = append(r.Warnings, "Transkrip belum lengkap")
 		}
@@ -261,7 +649,7 @@ func RankDrafts(ctx context.Context, ranker DraftRanker, drafts []store.Draft, c
 			r.Warnings = append(r.Warnings, "Batas potong melintasi transkrip")
 		}
 		if !hasData {
-			r.Reason = "Belum ada ucapan utuh, teks atau sampel gambar dalam rentang ini."
+			r.Reason = "Belum ada ucapan utuh, teks, atau gambar dalam rentang ini. Skor sementara dihitung dari susunan klip."
 			continue
 		}
 		encoded, err := json.Marshal(story)
@@ -276,31 +664,41 @@ func RankDrafts(ctx context.Context, ranker DraftRanker, drafts []store.Draft, c
 		}
 		input.Write(encoded)
 		stories = append(stories, story)
+		owners = append(owners, i)
 	}
 	if len(stories) == 0 {
+		sortDraftRanks(results)
 		return results, nil
 	}
 	input.WriteByte(']')
-	grades, err := ranker.RankDrafts(ctx, input.String())
+	key, err := draftKey(ai.DraftVersion(j.Version), input.String())
+	if err != nil {
+		return nil, err
+	}
+	if raw, ok := j.Cache.Get(ctx, key); ok {
+		var grades []ai.DraftGrade
+		if json.Unmarshal([]byte(raw), &grades) == nil {
+			if ranks, err := applyGrades(results, owners, stories, grades); err == nil {
+				if j.Ranker != nil {
+					j.Cache.Put(ctx, key, raw)
+				}
+				return ranks, nil
+			}
+		}
+	}
+	if j.Ranker == nil {
+		return nil, ErrDraftUncached
+	}
+	grades, err := j.Ranker.RankDrafts(ctx, input.String())
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrDraftAI, err)
 	}
-	if len(grades) != len(stories) {
-		return nil, ai.ErrBadAnswer
+	ranks, err := applyGrades(results, owners, stories, grades)
+	if err != nil {
+		return nil, err
 	}
-	byIndex := make(map[int]ai.DraftGrade, len(grades))
-	for _, g := range grades {
-		byIndex[g.Index] = g
+	if raw, err := json.Marshal(grades); err == nil {
+		j.Cache.Put(ctx, key, string(raw))
 	}
-	for _, story := range stories {
-		g, ok := byIndex[story.Index]
-		if !ok {
-			return nil, ai.ErrBadAnswer
-		}
-		if err := results[story.Index-1].grade(g, story.Scenes); err != nil {
-			return nil, err
-		}
-	}
-	slices.SortStableFunc(results, func(a, b DraftRank) int { return descNil(a.Score, b.Score) })
-	return results, nil
+	return ranks, nil
 }

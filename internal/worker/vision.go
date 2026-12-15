@@ -13,11 +13,130 @@ import (
 	"rangkai/internal/store"
 )
 
+const maxVisionRejects = 3
+
 type visionJob struct {
 	projectID, id, revision int64
 	duration                float64
 	fps                     int
 	checkEdges              bool
+}
+
+type visionFail struct {
+	revision int64
+	pairFail
+}
+
+func (w *Worker) VisionState(id, revision int64) (pending, failed bool) {
+	paused := w.ScorePaused() != ""
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.describer == nil || w.visionOff {
+		return false, false
+	}
+	if v, skip := w.visionSkip[id]; skip && v == revision {
+		return false, true
+	}
+	return !paused && !time.Now().Before(w.visionRetry), false
+}
+
+func (w *Worker) VisionOff() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.visionOff
+}
+
+func (w *Worker) RetryVision(ids ...int64) {
+	w.mu.Lock()
+	for _, id := range ids {
+		delete(w.visionSkip, id)
+		delete(w.visionFails, id)
+	}
+	if w.visionOff {
+		w.visionOff = false
+		w.visionRejects = maxVisionRejects - 1
+	}
+	w.visionRetry = time.Time{}
+	w.mu.Unlock()
+	w.Wake()
+}
+
+func (w *Worker) visionReady() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.describer == nil || w.visionOff || time.Now().Before(w.visionRetry) {
+		return false
+	}
+	w.visionRetry = time.Time{}
+	return true
+}
+
+func (w *Worker) visionDue() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !w.visionRetry.IsZero() && !time.Now().Before(w.visionRetry)
+}
+
+func (w *Worker) visionBlocked(id, revision int64) (skip, retry bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	v, ok := w.visionSkip[id]
+	f, failed := w.visionFails[id]
+	return ok && v == revision, failed && f.revision == revision
+}
+
+func (w *Worker) skipVision(job visionJob, rejected bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.visionSkip[job.id] = job.revision
+	delete(w.visionFails, job.id)
+	if rejected {
+		w.visionRejects++
+		w.visionOff = w.visionRejects >= maxVisionRejects
+	}
+}
+
+func (w *Worker) visionFailed(job visionJob, err error) {
+	config := ai.IsConfigError(err) || apiStatus(err) == http.StatusTooManyRequests
+	healthy := w.scoreLastOK
+	w.scoreLastOK = false
+	wait := scorePauseFor
+	w.mu.Lock()
+	if config {
+		if w.visionLimited {
+			wait *= 2
+		}
+		w.visionLimited = true
+	}
+	f, seen := w.visionFails[job.id]
+	if seen && f.revision == job.revision {
+		healthy = w.scoreAnswers != f.answers
+	} else {
+		f = visionFail{revision: job.revision}
+	}
+	f.answers = w.scoreAnswers
+	if isPairTempError(err) && (healthy || isSlowAnswer(err)) {
+		f.n++
+	}
+	if !config {
+		w.visionFails[job.id] = f
+	}
+	stop := f.n >= maxPairTempFails
+	if stop {
+		w.visionSkip[job.id] = job.revision
+		delete(w.visionFails, job.id)
+	}
+	w.visionRetry = time.Now().Add(wait)
+	w.mu.Unlock()
+	log := w.log.With("klip", job.id, "status", apiStatus(err))
+	if stop {
+		log.Warn("analisis visual gagal berulang, memakai transkrip")
+	} else {
+		log.Warn("analisis visual tertunda")
+	}
+	if config {
+		w.pauseScoring(err)
+	}
 }
 
 func (w *Worker) describeOne(ctx context.Context, job visionJob) {
@@ -45,7 +164,7 @@ func (w *Worker) describeOne(ctx context.Context, job visionJob) {
 	}
 	if err != nil {
 		log.Warn("gagal membuat cuplikan AI, memakai transkrip", "err", redactRoot(err.Error(), w.layout.Root))
-		w.visionSkip[job.id] = job.revision
+		w.skipVision(job, false)
 		return
 	}
 	call, cancel := context.WithTimeout(ctx, scoreTimeout)
@@ -56,21 +175,24 @@ func (w *Worker) describeOne(ctx context.Context, job visionJob) {
 	}
 	switch {
 	case errors.Is(err, ai.ErrNoVision):
-		w.visionOff = true
-		log.Info("model menolak gambar, penilaian dilanjutkan tanpa gambar")
+		w.skipVision(job, true)
+		log.Info("model menolak gambar klip, memakai transkrip")
 		return
 	case errors.Is(err, ai.ErrBadAnswer), apiStatus(err) == http.StatusRequestEntityTooLarge:
-		w.visionSkip[job.id] = job.revision
+		w.skipVision(job, false)
 		log.Warn("analisis visual tidak dapat dipakai, memakai transkrip")
 		return
 	case err != nil:
-		w.visionRetry = time.Now().Add(scorePauseFor)
-		log.Warn("analisis visual tertunda", "status", apiStatus(err))
-		if ai.IsConfigError(err) || apiStatus(err) == http.StatusTooManyRequests {
-			w.pauseScoring(err)
-		}
+		w.visionFailed(job, err)
 		return
 	}
+	w.scoreAnswers++
+	w.scoreLastOK = true
+	w.mu.Lock()
+	delete(w.visionFails, job.id)
+	w.visionRejects = 0
+	w.visionLimited = false
+	w.mu.Unlock()
 	var anchors []media.Anchor
 	for _, s := range v.Samples {
 		if s.Frame >= 1 && s.Frame <= len(times) {

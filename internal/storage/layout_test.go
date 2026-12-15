@@ -22,8 +22,8 @@ func exists(path string) bool {
 	return err == nil
 }
 
-// Sisa render dan normalisasi yang terpotong ikut dibersihkan, bukan hanya
-// sisa pratinjau; file final tidak disentuh.
+// Sisa render dan normalisasi yang terpotong serta cache pratinjau versi
+// lama dibersihkan; file final tidak disentuh.
 func TestRemoveTempsOutputsAndClips(t *testing.T) {
 	l := Layout{Root: t.TempDir()}
 	out := filepath.Join(l.ProjectDir(1), "outputs")
@@ -35,7 +35,7 @@ func TestRemoveTempsOutputsAndClips(t *testing.T) {
 		filepath.Join(clips, "3.mp4.tmp"),
 		filepath.Join(clips, "3.card.jpg.tmp"),
 		filepath.Join(clips, "3.mp4.k3xq9a2bcd.tmp"),
-		filepath.Join(l.PreviewDir(2), "abc.mp4.9.tmp"),
+		filepath.Join(l.ProjectDir(2), "previews", "abc.mp4"),
 	}
 	kept := []string{
 		filepath.Join(out, "7.mp4"),
@@ -65,7 +65,7 @@ func TestRemoveTempsOutputsAndClips(t *testing.T) {
 func TestRemoveOrphanProjects(t *testing.T) {
 	l := Layout{Root: t.TempDir()}
 	for _, id := range []int64{1, 2, 3} {
-		touch(t, filepath.Join(l.ProjectDir(id), "previews", "a.mp4"))
+		touch(t, filepath.Join(l.ProjectDir(id), "clips", "a.mp4"))
 	}
 	touch(t, filepath.Join(l.Root, "projects", "bukan-id", "x"))
 	touch(t, filepath.Join(l.Root, "projects", "007", "x"))

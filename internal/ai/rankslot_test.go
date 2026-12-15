@@ -556,3 +556,35 @@ func TestRankVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestRankDraftsArc(t *testing.T) {
+	const grade = `{"id":1,"skor":{"cerita":80},"alasan":"Pesan utuh.","periksa_segmen":0%s}`
+	for name, tc := range map[string]struct {
+		arc    string
+		issues int
+	}{
+		"hilang":     {"", 0},
+		"null":       {`,"alur":null`, 0},
+		"teks":       {`,"alur":"bagus"`, 0},
+		"satu objek": {`,"alur":{"ringkasan":"Serum.","masalah":{"kode":"penutup_dini","segmen_a":1,"kutipan_a":"sampai jumpa"}}`, 1},
+		"salah tipe": {`,"alur":{"ringkasan":5,"masalah":[{"kode":"pengulangan","segmen_a":1,"kutipan_a":"serum ini","segmen_b":"dua","kutipan_b":"serum ini"}]}`, 1},
+		"lengkap":    {`,"alur":{"ringkasan":"Serum.","janji":"","isi":"","cta":"","masalah":[{"kode":"penutup_dini","segmen_a":1,"kutipan_a":"sampai jumpa","segmen_b":0,"kutipan_b":""}]}`, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newLLMTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				io.WriteString(w, chatReply(`{"hasil":[`+fmt.Sprintf(grade, tc.arc)+`]}`))
+			})
+			got, err := c.RankDrafts(t.Context(), "[]")
+			if err != nil || len(got) != 1 || got[0].Aspects["cerita"] == nil || *got[0].Aspects["cerita"] != 80 {
+				t.Fatalf("RankDrafts = %+v, %v", got, err)
+			}
+			arc := got[0].Arc
+			if arc == nil {
+				arc = &StoryArc{}
+			}
+			if len(arc.Issues) != tc.issues {
+				t.Errorf("alur = %+v, ingin %d masalah", arc, tc.issues)
+			}
+		})
+	}
+}

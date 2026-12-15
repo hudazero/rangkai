@@ -29,9 +29,12 @@ const (
 
 type idleQueue struct{}
 
-func (idleQueue) Wake()               {}
-func (idleQueue) Paused() string      { return "" }
-func (idleQueue) ScorePaused() string { return "" }
+func (idleQueue) Wake()                                 {}
+func (idleQueue) Paused() string                        { return "" }
+func (idleQueue) ScorePaused() string                   { return "" }
+func (idleQueue) VisionState(int64, int64) (bool, bool) { return false, false }
+func (idleQueue) VisionOff() bool                       { return false }
+func (idleQueue) RetryVision(...int64)                  {}
 
 // TestComboParity memastikan urutan dan kecocokan daftar_kombinasi sama
 // dengan ai_combos di GET /api/projects/{id} (snapshot.go meniru

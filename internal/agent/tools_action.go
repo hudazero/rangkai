@@ -120,15 +120,15 @@ func actionTools() []*tool {
 			execute: executeUlangiTranskrip,
 		},
 		{
-			name: "susun_draf", kind: kindAction, generic: "Menyiapkan susunan draf",
+			name: "susun_draf", kind: kindAction, generic: "Menyusun dan meninjau draf",
 			desc:    "Usulkan draf video baru untuk ditinjau. Boleh mengulang klip atau memakai beberapa Body. Mulai dan selesai dalam detik sumber normalisasi, volume 0–1 default 1. Tampil dihitung dari awal segmen setelah dipotong. B-roll senyap, full atau sudut dengan lebar default 36 persen. Maksimal 32 B-roll per draf. Teks layar terpisah dari subtitle. Dalam segmen, semua lapisan harus muat dan satu jenis tidak boleh bertumpuk. Persetujuan hanya menyimpan draf.",
 			schema:  draftSchema,
 			prepare: prepareDraft,
 			execute: executeDraft,
 		},
 		{
-			name: "susun_alternatif", kind: kindAction, generic: "Menyiapkan alternatif draf",
-			desc:    "Ajukan dua atau tiga draf berbeda dalam satu permintaan. Aturan waktu dan lapisan mengikuti susun_draf. Bedakan pilihan klip, urutan atau potongan, sertakan alasan tiap versi. Persetujuan menyimpan seluruh paket tanpa render.",
+			name: "susun_alternatif", kind: kindAction, generic: "Menyusun dan meninjau alternatif",
+			desc:    "Ajukan dua atau tiga draf berbeda dalam satu permintaan. Aturan waktu dan lapisan mengikuti susun_draf. Bedakan pilihan klip, urutan atau potongan, sertakan alasan tiap versi. Versi yang hanya menukar klip mirip ditahan sekali untuk diperbaiki. Persetujuan menyimpan seluruh paket tanpa render.",
 			schema:  `{"type":"object","properties":{"draf":{"type":"array","minItems":2,"maxItems":3,"items":` + draftSchema + `}},"required":["draf"],"additionalProperties":false}`,
 			prepare: prepareAlternatives,
 			execute: executeAlternatives,

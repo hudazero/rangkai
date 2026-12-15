@@ -30,6 +30,10 @@ const (
 	fpAudioStep  = 0.05 // detik per nilai Audio
 	fpAudioFloor = -80
 	fpMagic      = "RFP1"
+
+	fpLookSamples = 32
+	fpMaxLookDist = 0.075
+	fpMinLookCorr = 0.80
 )
 
 // Fingerprint membuat sidik jari dari klip hasil Normalize (selalu punya
@@ -231,6 +235,48 @@ func frameDist(a, b *[fpFrameBytes]int16) float64 {
 		sum += d
 	}
 	return float64(sum) / (fpFrameBytes * 255)
+}
+
+func SimilarLook(a, b Fingerprint) bool {
+	return looksLike(a, b) && looksLike(b, a)
+}
+
+func looksLike(a, b Fingerprint) bool {
+	if len(a.centered) == 0 || len(b.centered) == 0 {
+		return false
+	}
+	step := max(1, len(a.centered)/fpLookSamples)
+	frames := float64((len(a.centered) + step - 1) / step)
+	nearest := func(value func(x, y *[fpFrameBytes]int16) float64, limit float64) bool {
+		var sum float64
+		for i := 0; i < len(a.centered); i += step {
+			best := math.Inf(1)
+			for j := range b.centered {
+				best = min(best, value(&a.centered[i], &b.centered[j]))
+			}
+			if sum += best; sum > limit*frames {
+				return false
+			}
+		}
+		return true
+	}
+	return nearest(frameDist, fpMaxLookDist) &&
+		nearest(func(x, y *[fpFrameBytes]int16) float64 { return 1 - frameCorr(x, y) }, 1-fpMinLookCorr)
+}
+
+func frameCorr(a, b *[fpFrameBytes]int16) float64 {
+	var ab, aa, bb int64
+	for k := range a {
+		x, y := int64(a[k]), int64(b[k])
+		ab, aa, bb = ab+x*y, aa+x*x, bb+y*y
+	}
+	if aa == 0 && bb == 0 {
+		return 1
+	}
+	if aa == 0 || bb == 0 {
+		return 0
+	}
+	return float64(ab) / math.Sqrt(float64(aa)*float64(bb))
 }
 
 func hasSound(env []float32) bool {

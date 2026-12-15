@@ -97,7 +97,21 @@ function insertionPoint(seg, type, preferred, first = 0) {
   return choices.find((n) => n >= preferred) ?? choices[0];
 }
 
-function timelinePlayer(h, projectID, onPlay) {
+function timelineCaptions(list, fps, captions) {
+  const out = [];
+  list.forEach((s, i) => {
+    const begin = (s.in_frame + Math.floor((overlap(list[i - 1]) + 1) / 2)) / fps;
+    const end = (s.out_frame - Math.floor(overlap(s) / 2)) / fps;
+    const offset = (s.at - s.in_frame) / fps;
+    for (const line of captions[s.clip_id] || []) {
+      const from = Math.max(begin, line.start) + offset, to = Math.min(end, line.end) + offset;
+      if (to > from) out.push({ from: Math.round(from * 100) * 10, to: Math.round(to * 100) * 10, text: line.text });
+    }
+  });
+  return out;
+}
+
+export function timelinePlayer(h, projectID, onPlay, { height = 330, onUpdate = () => {} } = {}) {
   const makeVideo = () => h('video', { playsinline: true, preload: 'auto', hidden: true });
   let current = makeVideo();
   let next = makeVideo();
@@ -109,14 +123,15 @@ function timelinePlayer(h, projectID, onPlay) {
   const shade = h('div', { class: 'tl-fade', hidden: true });
   const stage = h('div', { class: 'tl-stage' }, videos, shade, title, caption);
   const status = h('div', { class: 'muted small', role: 'status' });
-  const play = h('button', { onclick: toggle }, 'Putar');
+  const play = h('button', { type: 'button', onclick: toggle }, 'Putar');
   const scrub = h('input', { type: 'range', min: 0, step: 1, value: 0, 'aria-label': 'Posisi draf',
     oninput: () => seek(Number(scrub.value), false) });
   const time = h('output', { class: 'small' });
   const el = h('div', { class: 'tl-player', hidden: true }, stage,
     h('div', { class: 'tl-row' }, play, scrub, time), status);
 
-  let list = [], clips, fps, total, index = -1, frame = 0;
+  let list = [], clips, fps, total = 0, index = -1, frame = 0;
+  let captions = {}, lines = [];
   let playing = false, pending = 0, generation = 0, stopAt = 0;
   let loadedLayer, visibleTitle;
   const source = (cut) => '/api/projects/' + projectID + '/clips/' + cut.clip_id + '/media?rev=' + cut.media_revision + '&gain=' + (cut.source_gain_db || 0);
@@ -151,18 +166,32 @@ function timelinePlayer(h, projectID, onPlay) {
     else video.onloadedmetadata = place;
   }
 
-  function pause() {
+  function report(text, kind = '') {
+    if (status.textContent !== text) status.textContent = text;
+    status.dataset.kind = kind;
+  }
+
+  function setPlaying(run) {
+    playing = run;
+    play.textContent = run ? 'Jeda' : 'Putar';
+  }
+
+  function halt() {
     generation++;
-    playing = false;
+    setPlaying(false);
     stopAt = 0;
-    play.textContent = 'Putar';
     cancelAnimationFrame(pending);
     for (const v of videos) v.pause();
   }
 
+  function pause() {
+    halt();
+    onUpdate();
+  }
+
   function stopWithError(message) {
     pause();
-    status.textContent = message;
+    report(message, 'error');
   }
 
   function start(video) {
@@ -189,9 +218,13 @@ function timelinePlayer(h, projectID, onPlay) {
       title.dataset.position = heading?.position || '';
       title.dataset.style = heading?.style || '';
     }
-    const t = (seg.in_frame + local) / fps;
-    const line = clips.get(seg.clip_id)?.transcript_segments?.find((s) => s.start <= t && t < s.end);
-    const text = line?.text || '';
+    drawCaption();
+    onUpdate();
+  }
+
+  function drawCaption() {
+    const ms = Math.floor(frame * (1 / fps) * 1000);
+    const text = frame === total ? '' : lines.filter((l) => l.from <= ms && ms < l.to).map((l) => l.text).reverse().join('\n');
     if (caption.textContent !== text) caption.textContent = text;
   }
 
@@ -270,12 +303,11 @@ function timelinePlayer(h, projectID, onPlay) {
       }
       if (playing && (at >= seg.out_frame || current.ended)) {
         if (index + 1 < list.length) return advancePlayback();
-        pause();
+        halt();
         current.currentTime = (seg.out_frame - 1) / fps;
         frame = total;
-        status.textContent = 'Selesai';
+        report('Selesai');
         showPosition();
-        caption.textContent = '';
         return;
       }
       const pos = seg.at + Math.max(0, Math.min(span(seg) - 1, at - seg.in_frame));
@@ -293,11 +325,10 @@ function timelinePlayer(h, projectID, onPlay) {
       current.pause();
       next.pause();
       overlay.pause();
-      status.textContent = 'Memuat video…';
+      report('Memuat video…', 'loading');
     } else {
-      const text = mixed ? 'Dissolve · ' + clips.get(seg.clip_id).label + ' → ' + clips.get(list[index + 1].clip_id).label
-        : 'Segmen ' + (index + 1) + ' dari ' + list.length + ' · ' + clips.get(seg.clip_id).label;
-      if (status.textContent !== text) status.textContent = text;
+      report(mixed ? 'Dissolve · ' + clips.get(seg.clip_id).label + ' → ' + clips.get(list[index + 1].clip_id).label
+        : 'Segmen ' + (index + 1) + ' dari ' + list.length + ' · ' + clips.get(seg.clip_id).label);
       if (playing) {
         start(current);
         if (mixed) start(next);
@@ -309,7 +340,7 @@ function timelinePlayer(h, projectID, onPlay) {
 
   function seek(to, run, until = 0) {
     if (!list.length) return;
-    pause();
+    halt();
     stopAt = until;
     frame = Math.min(Math.max(0, to), total - 1);
     const dest = list.findIndex((s) => frame < s.at + span(s));
@@ -317,9 +348,8 @@ function timelinePlayer(h, projectID, onPlay) {
     if (swap) [current, next] = [next, current];
     index = dest;
     const seg = list[index];
-    playing = run;
-    play.textContent = run ? 'Jeda' : 'Putar';
-    status.textContent = 'Memuat video…';
+    setPlaying(run);
+    report('Memuat video…', 'loading');
     showPosition();
     current.hidden = true;
     current.style.zIndex = 0;
@@ -332,14 +362,22 @@ function timelinePlayer(h, projectID, onPlay) {
 
   function toggle() {
     if (playing) return pause();
-    onPlay();
-    seek(frame === total ? 0 : frame, true);
+    run();
   }
 
-  function clear() {
-    pause();
+  function run(from = frame, until = 0) {
+    onPlay();
+    seek(from >= total ? 0 : from, true, until);
+  }
+
+  function clear(message = '') {
+    halt();
     index = -1;
     list = [];
+    lines = [];
+    frame = total = 0;
+    caption.textContent = '';
+    report(message, message ? 'empty' : '');
     loadedLayer = visibleTitle = undefined;
     title.textContent = '';
     el.hidden = true;
@@ -360,9 +398,18 @@ function timelinePlayer(h, projectID, onPlay) {
   const onVisibility = () => { if (document.hidden) pause(); };
   document.addEventListener('visibilitychange', onVisibility);
   return {
-    el, pause, clear,
+    el, stage, status, pause, clear, toggle, run,
+    playing: () => playing,
+    time: () => fps ? (frame + .001) / fps : 0,
+    seek: (to) => seek(to, playing),
     showSubtitles(show) { caption.hidden = !show; },
-    set(segments, project, media, at = frame) {
+    captions(map) {
+      captions = map || {};
+      if (!list.length) return;
+      lines = timelineCaptions(list, fps, captions);
+      drawCaption();
+    },
+    set(segments, project, media, at = frame, play = false) {
       clips = media;
       fps = project.fps;
       total = 0;
@@ -373,13 +420,15 @@ function timelinePlayer(h, projectID, onPlay) {
         const titles = (s.layers || []).filter((l) => l.type === 'text');
         return { ...s, at, overlays, titles, fadeIn: Math.ceil(fade(segments[i - 1]) / 2) };
       });
+      lines = timelineCaptions(list, fps, captions);
+      index = -1;
       el.hidden = false;
       stage.style.aspectRatio = project.width + ' / ' + project.height;
-      stage.style.maxWidth = Math.round(330 * project.width / project.height) + 'px';
+      stage.style.maxWidth = Math.round(height * project.width / project.height) + 'px';
       const bottomTitle = list.some((s) => s.titles.some((l) => l.position === 'bottom'));
       stage.style.setProperty('--tl-caption-bottom', bottomTitle ? '28%' : project.height > project.width ? '22%' : '8%');
       scrub.max = total;
-      seek(at, false);
+      seek(at, play);
     },
     jump(i, offset) { seek(list[i].at + (offset ?? overlap(list[i - 1])), false); },
     previewJoin(i, seconds) {
@@ -401,6 +450,9 @@ function timelinePlayer(h, projectID, onPlay) {
   };
 }
 
+const arcBody = { menepati: 'ditepati', sebagian: 'ditepati sebagian', meleset: 'belum dijawab' };
+const arcCTA = { nyambung: 'terhubung', lemah: 'kurang terhubung', lepas: 'tidak terhubung' };
+
 function draftRanking({ h, api, endpoint, button, row, openDraft }) {
   const aspectNames = { hook: 'Hook', cerita: 'Cerita', visual: 'Visual', retensi: 'Retensi',
     pesan: 'Pesan', sinkron: 'Audio dan gambar', cta: 'CTA', potongan: 'Potongan' };
@@ -409,23 +461,23 @@ function draftRanking({ h, api, endpoint, button, row, openDraft }) {
   const results = h('div', { class: 'tl-rank-results' });
   const checkVisual = h('input', { type: 'checkbox', checked: true, onchange: () => reset() });
   const submit = button('Nilai pilihan', rank);
-  const cancel = button('Batalkan', () => pending?.abort(), { hidden: true });
+  const cancel = button('Batalkan', () => stop('Penilaian dibatalkan.'), { hidden: true });
   const note = h('div', { class: 'muted small' });
   const el = h('details', { class: 'tl-ranking', hidden: true },
     h('summary', {}, 'Ranking draf AI'), note, choices,
     h('label', { class: 'check' }, checkVisual, 'Cek gambar sambungan pada 5 draf teratas yang memiliki sambungan'),
     h('div', { class: 'small muted' }, 'Jika dicentang, AI menerima hingga 12 pasangan gambar dalam 3 lembar. Penilaian gambar bisa menambah biaya.'),
     row(submit, cancel, status), results);
-  let data, pending, basis, menu, sources;
+  let data, pending, lookup, timer, running = false, restored = false, basis, menu, sources;
   const picked = new Map();
   const selection = () => data.drafts.filter((d) => picked.get(d.draft_id) === d.revision);
   function controls() {
-    const count = picked.size;
-    submit.textContent = pending ? 'Menilai…' : 'Nilai pilihan (' + count + ')';
-    submit.disabled = !!pending || !count || count > data.draft_rank_limit || !!basis;
-    cancel.hidden = !pending;
-    choices.inert = !!pending;
-    checkVisual.disabled = !!pending;
+    const count = picked.size, busy = !!pending || running;
+    submit.textContent = busy ? 'Menilai…' : 'Nilai pilihan (' + count + ')';
+    submit.disabled = busy || !count || count > data.draft_rank_limit || !!basis;
+    cancel.hidden = !busy;
+    choices.inert = busy;
+    checkVisual.disabled = busy;
   }
   function reset(message = '') {
     basis = null;
@@ -454,25 +506,37 @@ function draftRanking({ h, api, endpoint, button, row, openDraft }) {
       }
       return h('label', { class: 'check' }, checkbox, d.name + ' · D' + d.draft_id + '-v' + d.revision);
     }));
-    note.textContent = 'Pilih hingga ' + data.draft_rank_limit + ' revisi tersimpan. AI menilai transkrip, teks, dan metadata yang tersedia tanpa render. Hasil berlaku selama halaman ini terbuka.';
+    note.textContent = 'Pilih hingga ' + data.draft_rank_limit + ' revisi tersimpan. AI menilai transkrip, teks, dan metadata yang tersedia tanpa render. Hasil tersimpan dan dipakai lagi selama draf dan bahannya tidak berubah.';
     controls();
   }
   function show(ranks) {
     const drafts = new Map(data.drafts.map((d) => [d.draft_id, d]));
     results.replaceChildren(...ranks.map((r, i) => {
       const d = drafts.get(r.draft_id);
-      const heading = (r.score == null ? 'Belum dinilai' : (i + 1) + '. ' + r.score + '/100') +
-        ' · ' + d.name + ' · D' + d.draft_id + '-v' + d.revision;
+      const heading = (i + 1) + '. ' + r.score + '/100' + (r.provisional ? ' (sementara)' : '') +
+        ' · bukti ' + r.evidence + '% · ' + d.name + ' · D' + d.draft_id + '-v' + d.revision;
       const open = (index, join = false) => openDraft(d.draft_id, d.revision, index, join);
       const breakdown = Object.entries(aspectNames).map(([key, name]) => name + ' ' + (r.aspects?.[key] ?? '—'));
       const joins = r.joins || [];
       const scored = joins.filter((j) => j.score != null).length;
+      const issues = r.arc?.issues || [];
+      const story = [
+        r.arc?.summary && 'Alur: ' + r.arc.summary,
+        r.arc?.promise && 'Janji pembuka: “' + r.arc.promise + '”' + (arcBody[r.arc.body] ? ' (' + arcBody[r.arc.body] + ')' : ''),
+        arcCTA[r.arc?.cta] && 'CTA ' + arcCTA[r.arc.cta] + ' dengan isi',
+      ].filter(Boolean);
       return h('div', { class: 'tl-rank-item' }, row(h('strong', {}, heading),
         button('Buka draf', () => open(0)),
-        r.review_segment ? button('Cek segmen ' + r.review_segment, () => open(r.review_segment - 1)) : null),
+        r.review_segment && !issues.some((is) => is.segment === r.review_segment) ? button('Cek segmen ' + r.review_segment, () => open(r.review_segment - 1)) : null),
       h('span', {}, r.reason),
+      story.length > 0 && h('span', { class: 'muted' }, story.join(' · ')),
+      issues.map((is) => row(
+        button('Cek segmen ' + is.segment, () => open(is.segment - 1)),
+        h('span', {}, (is.other_segment ? 'Segmen ' + Math.min(is.segment, is.other_segment) + ' dan ' + Math.max(is.segment, is.other_segment) + ': ' : '') +
+          is.reason + (is.visual ? ' (dari deskripsi gambar)' : '')))),
       r.warnings?.length && h('span', { class: 'muted' }, 'Cek dulu · ' + r.warnings.join(' · ')),
-      r.score != null && h('span', { class: 'muted small' }, breakdown.join(' · ')),
+      r.provisional && h('span', { class: 'muted small' }, 'Bukti belum cukup, jadi draf ini ditempatkan setelah draf yang buktinya lebih lengkap.'),
+      r.aspects && h('span', { class: 'muted small' }, breakdown.join(' · ')),
       joins.length ? h('details', { class: 'tl-join-review' },
         h('summary', {}, 'Gambar sambungan · ' + scored + '/' + r.join_count + ' dinilai'),
         h('span', { class: 'muted small' }, r.visual_updated
@@ -484,27 +548,78 @@ function draftRanking({ h, api, endpoint, button, row, openDraft }) {
           h('span', {}, j.reason)))) : null);
     }));
   }
+  function accept(result, message) {
+    sources = new Set(result.clip_ids);
+    basis = evidenceKey(data, sources);
+    show(result.ranks);
+    status.textContent = message + ' Tanda — berarti aspek tidak dinilai.';
+  }
   async function rank() {
-    if (submit.disabled || pending) return;
+    if (submit.disabled) return;
     const drafts = selection().map(({ draft_id, revision }) => ({ draft_id, revision }));
+    lookup?.abort();
     const request = pending = new AbortController();
     status.textContent = checkVisual.checked ? 'Menilai cerita dan memeriksa gambar sambungan…' : 'Menilai cerita dan metadata…';
     controls();
     try {
-      const { ranks, clip_ids } = await api('POST', endpoint + '/rank', { drafts, check_visual: checkVisual.checked }, request.signal);
-      if (!request.signal.aborted) {
-        sources = new Set(clip_ids);
-        basis = evidenceKey(data, sources);
-        show(ranks);
-        status.textContent = 'Urutan untuk revisi terpilih. Tanda — berarti aspek tidak dinilai.';
-      }
+      const result = await api('POST', endpoint + '/rank', { drafts, check_visual: checkVisual.checked }, request.signal);
+      if (!request.signal.aborted) accept(result, 'Urutan untuk revisi terpilih.');
     } catch (e) {
-      if (!request.signal.aborted) reset(e.message);
+      if (!request.signal.aborted) {
+        pending = null;
+        reset(e.message);
+        if (!e.status || e.status === 409) restore();
+      }
     } finally {
-      pending = null;
-      if (request.signal.aborted && selection().length === drafts.length) reset('Penilaian dibatalkan.');
+      if (pending === request) pending = null;
       controls();
     }
+  }
+  async function stop(message) {
+    clearTimeout(timer);
+    lookup?.abort();
+    pending?.abort();
+    const request = pending = new AbortController();
+    reset(message);
+    try {
+      await api('DELETE', endpoint + '/rank', undefined, request.signal);
+      running = false;
+    } catch (e) {
+      if (!request.signal.aborted) status.textContent = e.message;
+    } finally {
+      if (pending === request) pending = null;
+      controls();
+      if (running && !request.signal.aborted) timer = setTimeout(restore, 3000);
+    }
+  }
+  async function restore() {
+    clearTimeout(timer);
+    lookup?.abort();
+    const request = lookup = new AbortController();
+    let last;
+    try {
+      last = await api('GET', endpoint + '/rank', undefined, request.signal);
+    } catch {
+      if (running && !request.signal.aborted) timer = setTimeout(restore, 3000);
+      return;
+    }
+    if (request.signal.aborted || pending) return;
+    const waited = running;
+    running = last.running;
+    const usable = last.ranks && last.drafts.every((ref) => data.drafts.some((d) => d.draft_id === ref.draft_id && d.revision === ref.revision)) &&
+      (!picked.size || picked.size === last.drafts.length && last.drafts.every((ref) => picked.get(ref.draft_id) === ref.revision));
+    if (running) {
+      status.textContent = 'Penilaian sebelumnya masih berjalan…';
+      timer = setTimeout(restore, 3000);
+    } else if (usable && !basis) {
+      for (const ref of last.drafts) picked.set(ref.draft_id, ref.revision);
+      drawChoices();
+      checkVisual.checked = last.check_visual;
+      accept(last, 'Hasil terakhir dimuat tanpa memanggil AI lagi.');
+    } else if (waited) {
+      reset('Penilaian sebelumnya selesai. Pilih draf untuk menilai lagi.');
+    }
+    controls();
   }
   return {
     el,
@@ -512,21 +627,38 @@ function draftRanking({ h, api, endpoint, button, row, openDraft }) {
       data = fresh;
       el.hidden = !data.draft_rank_limit || !data.drafts.length;
       if (((pending || basis) && selection().length !== picked.size) || (basis && basis !== evidenceKey(data, sources))) {
-        pending?.abort();
-        reset('Revisi atau bahan berubah. Pilih revisi terbaru dan nilai ulang.');
+        (pending ? stop : reset)('Revisi atau bahan berubah. Pilih revisi terbaru dan nilai ulang.');
       }
       if (menu !== key) {
         menu = key;
         drawChoices();
       }
+      if (!restored && !el.hidden) {
+        restored = true;
+        restore();
+      }
     },
-    dispose() { pending?.abort(); },
+    dispose() {
+      clearTimeout(timer);
+      running = false;
+      lookup?.abort();
+      pending?.abort();
+    },
   };
 }
 
 function evidenceKey(data, ids) {
   return JSON.stringify(data.clips.filter((c) => ids.has(c.id)).map((c) => [c.id, c.status, c.duplicate_of, c.media_revision,
     c.edit_gain_db, c.transcript_status, c.transcript_segments, data.ai_reviews?.[c.id]]));
+}
+
+function visionText(v) {
+  if (!v || v.done >= v.total) return '';
+  if (v.off) return 'Model AI tidak menerima gambar. Draf dinilai dari transkrip dan teks tanpa analisis visual.';
+  const parts = [];
+  if (v.done + v.failed < v.total) parts.push('Analisis visual: ' + v.done + ' dari ' + v.total + ' klip siap.');
+  if (v.failed) parts.push(v.failed + ' klip gagal dianalisis visual. Coba lagi lewat Susun dengan AI.');
+  return parts.join(' ');
 }
 
 function applyJoinCuts(segments, changes) {
@@ -562,8 +694,12 @@ export function draftPanel(projectID, { h, api, toast, refresh, closePlayer, sug
   const redo = button('Ulangi', () => restore(future, past));
   const save = button('Simpan draf', () => persist(false), { class: 'primary' });
   const render = button('Ekspor draf ini', exportDraft, { class: 'primary' });
-  const subtitles = h('input', { type: 'checkbox', onchange: () => player.showSubtitles(subtitles.checked) });
+  const subtitles = h('input', { type: 'checkbox', onchange() {
+    player.showSubtitles(subtitles.checked);
+    controls();
+  } });
   const subLabel = h('label', { class: 'check' }, subtitles, 'Sertakan subtitle');
+  const subNote = h('span', { class: 'muted small', role: 'status', hidden: true });
   const copy = button('Simpan salinan', () => persist(true));
   const remove = button('Hapus draf', destroy, { class: 'danger ghost' });
   const state = h('span', { class: 'muted small', role: 'status' });
@@ -574,20 +710,22 @@ export function draftPanel(projectID, { h, api, toast, refresh, closePlayer, sug
     row(name, undo, redo, button('Tutup', () => { if (canLeave()) reset(); })),
     row(addPicker, add, smartCut, automatic), strip, warning, suggestions,
     h('div', { class: 'tl-work' }, player.el, details),
-    row(save, copy, aiEffects, remove, state), row(render, subLabel));
+    row(save, copy, aiEffects, remove, state), row(render, subLabel, subNote));
   const title = h('h2', {}, 'Draf video');
   const create = button('Draf baru', () => createFrom([]));
   const variants = h('select', { hidden: true, 'aria-label': 'Jumlah draf dari AI' },
     option(3, '3 alternatif'), option(2, '2 alternatif'), option(1, '1 draf'));
   const compose = button('Susun dengan AI', () => {
+    if (data.ai_scoring) api('POST', endpoint + '/analyze').then(refresh, (e) => toast(e.message, 'warn'));
     const task = variants.value === '1' ? 'Susun satu draf baru.' :
       'Susun ' + variants.value + ' alternatif dalam satu usulan susun_alternatif. Bedakan pembuka, alur cerita atau potongan yang bermakna. Beri nama dan alasan tiap versi.';
     suggest(task + ' Gunakan klip siap di proyek ini. Periksa transkrip dan metadata visual. Rapikan sambungan dengan mempertimbangkan jeda suara dan gerakan. Ajukan untuk saya tinjau tanpa render.');
   }, { hidden: true, class: 'primary' });
+  const vision = h('div', { class: 'muted small', role: 'status', hidden: true });
   const el = h('section', { class: 'card timeline', hidden: true },
     row(title, picker, create, variants, compose),
     h('div', { class: 'muted small' }, 'Susun klip dan coba potongan langsung. Perubahan hanya berlaku pada draf ini.'),
-    ranking.el, editor);
+    vision, ranking.el, editor);
 
   let data, clips = new Map(), selected = 0, selectedLayer = -1, segments = [], saved, original;
   let busy = false, disposed = false, valid = false, mediaKey = '', menuKey = '';
@@ -622,6 +760,14 @@ export function draftPanel(projectID, { h, api, toast, refresh, closePlayer, sug
     const changed = id && data.drafts.find((d) => d.draft_id === id)?.revision !== saved.revision;
     const unsaved = dirty();
     const blocked = !valid || !name.value.trim();
+    const untranscribed = data.stt_enabled && subtitles.checked
+      ? [...new Set(segments.map((s) => clips.get(s.clip_id)))].filter((c) => c && !['done', 'skipped'].includes(c.transcript_status)) : [];
+    const failed = untranscribed.filter((c) => c.transcript_status === 'failed').map((c) => c.label);
+    const waiting = untranscribed.length > 0;
+    const reason = failed.length
+      ? 'Transkrip ' + failed.join(', ') + ' gagal. Ulangi transkripnya atau matikan subtitle.'
+      : 'Subtitle belum lengkap. Tunggu transkrip semua segmen selesai atau matikan subtitle.';
+    if (subNote.textContent !== reason) subNote.textContent = reason;
     undo.disabled = !past.length;
     redo.disabled = !future.length;
     add.disabled = !clips.size || segments.length >= 32;
@@ -629,9 +775,10 @@ export function draftPanel(projectID, { h, api, toast, refresh, closePlayer, sug
     smartCut.disabled = !valid || segments.length < 2;
     aiEffects.disabled = !id || blocked || unsaved || !!changed;
     save.disabled = blocked || !!changed || !unsaved;
-    render.disabled = blocked || !!changed || unsaved || !id;
-    render.title = render.disabled ? 'Simpan draf yang valid sebelum ekspor.' : 'Render hanya revisi ini';
+    render.disabled = blocked || !!changed || unsaved || !id || waiting;
+    render.title = waiting ? subNote.textContent : render.disabled ? 'Simpan draf yang valid sebelum ekspor.' : 'Render hanya revisi ini';
     subLabel.hidden = !data.stt_enabled;
+    subNote.hidden = !waiting;
     remove.hidden = copy.hidden = !id;
     remove.disabled = !!changed;
     copy.disabled = blocked;
@@ -1139,6 +1286,10 @@ export function draftPanel(projectID, { h, api, toast, refresh, closePlayer, sug
       const ready = data.clips.filter((c) => c.status === 'ready' && !c.duplicate_of && frames(c) > 0);
       el.hidden = editor.hidden && !ready.length && !data.drafts.length;
       variants.disabled = compose.disabled = create.disabled = !ready.length;
+      const progress = visionText(data.ai_vision);
+      vision.hidden = !progress;
+      if (vision.textContent !== progress) vision.textContent = progress;
+      player.captions(data.captions);
       const menu = JSON.stringify(data.drafts);
       ranking.sync(data, menu);
       if (cutBasis && evidenceKey(data, cutBasis.ids) !== cutBasis.basis) clearCuts();

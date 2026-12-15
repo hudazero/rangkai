@@ -556,3 +556,33 @@ func TestProjectDeleted(t *testing.T) {
 	check(p2.ID, false)
 	check(p2.ID+1, false)
 }
+
+func TestDraftAIProjects(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+	idle, drafts, arranged := mustProject(t, st), mustProject(t, st), mustProject(t, st)
+	if err := st.SetDraftAI(ctx, drafts.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetArranged(ctx, arranged.ID); err != nil {
+		t.Fatal(err)
+	}
+	list, err := st.ListVisionProjects(ctx)
+	if err != nil || len(list) != 2 || list[0].ID != arranged.ID || list[1].ID != drafts.ID {
+		t.Fatalf("ListVisionProjects = %+v, %v", list, err)
+	}
+	if err := st.SetDraftAI(ctx, arranged.ID+1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("proyek tidak ada = %v", err)
+	}
+	for _, value := range []string{"satu", "dua"} {
+		if err := st.SaveDraftRank(ctx, idle.ID, "kunci", value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if raw, found, err := st.FindDraftRank(ctx, idle.ID, "kunci"); err != nil || !found || raw != "dua" {
+		t.Fatalf("FindDraftRank = %q, %v, %v", raw, found, err)
+	}
+	if _, found, err := st.FindDraftRank(ctx, drafts.ID, "kunci"); err != nil || found {
+		t.Fatalf("penilaian proyek lain terbaca: %v, %v", found, err)
+	}
+}

@@ -21,6 +21,7 @@ type snapshot struct {
 	// sama dengan api.aiSummary (lihat parity_test.go).
 	sum     *score.Summary
 	planned []score.ComboRef // score.Combos(clips, score.Planned)
+	similar []score.Likeness
 
 	now         time.Time
 	queuePaused string
@@ -48,12 +49,17 @@ func (r *Runner) loadSnapshot(ctx context.Context, projectID int64) (*snapshot, 
 	if err != nil {
 		return nil, fmt.Errorf("baca video: %w", err)
 	}
+	var looks [][2]int64
+	if r.d.Looks != nil {
+		looks = r.d.Looks.Looks(ctx, projectID, clips)
+	}
 	s := &snapshot{
 		project:  p,
 		clips:    clips,
 		outputs:  outputs,
 		arranged: p.ArrangedAt != nil || store.HasComboOutput(outputs),
 		planned:  score.Combos(clips, score.Planned),
+		similar:  score.Similar(clips, r.d.ScoreVersion, looks),
 		now:      time.Now(),
 		scoreOn:  r.d.ScoreVersion != "",
 		sttOn:    r.d.STTEnabled,

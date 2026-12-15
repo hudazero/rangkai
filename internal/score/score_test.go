@@ -1,9 +1,13 @@
 package score
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -688,5 +692,410 @@ func TestReason(t *testing.T) {
 	}
 	if got := shortQuote(strings.Repeat("x", 60)); got != strings.Repeat("x", 60) {
 		t.Errorf("kutipan tepat 60 rune tidak boleh dipotong: %q", got)
+	}
+}
+
+type fakeJudge struct {
+	calls int
+	cache map[string]string
+	arc   *ai.StoryArc
+	story int
+}
+
+func (f *fakeJudge) Get(_ context.Context, key string) (string, bool) {
+	raw, ok := f.cache[key]
+	return raw, ok
+}
+
+func (f *fakeJudge) Put(_ context.Context, key, value string) { f.cache[key] = value }
+
+func (f *fakeJudge) RankDrafts(_ context.Context, input string) ([]ai.DraftGrade, error) {
+	f.calls++
+	var stories []draftStory
+	if err := json.Unmarshal([]byte(input), &stories); err != nil {
+		return nil, err
+	}
+	grades := make([]ai.DraftGrade, len(stories))
+	for i, s := range stories {
+		grades[i] = ai.DraftGrade{Index: s.Index, Reason: "Pesan utuh.", Aspects: map[string]*int{}}
+		for k := range draftWeights {
+			n := 70
+			if k == "cerita" && f.story != 0 {
+				n = f.story
+			}
+			grades[i].Aspects[k] = &n
+		}
+		grades[i].Arc = f.arc
+	}
+	return grades, nil
+}
+
+func draft(id int64, clips ...store.Clip) store.Draft {
+	d := store.Draft{ID: id, Revision: 1, Name: "Draf " + strconv.FormatInt(id, 10)}
+	for _, c := range clips {
+		d.Segments = append(d.Segments, store.DraftSegment{DraftCut: store.DraftCut{ClipID: c.ID, OutFrame: 90, Volume: 1}})
+	}
+	return d
+}
+
+func TestRankDraftsEvidence(t *testing.T) {
+	spoken := []store.Clip{clip(1, store.SegmentHook, 1, "kulit kusam", "bikin minder"), clip(2, store.SegmentBody, 1, "serum ini", "bikin cerah")}
+	silent := []store.Clip{clip(3, store.SegmentHook, 2), clip(4, store.SegmentBody, 2)}
+	waiting := []store.Clip{clip(5, store.SegmentHook, 3), clip(6, store.SegmentBody, 3)}
+	for i := range silent {
+		silent[i].HasAudio, silent[i].TranscriptStatus = false, store.TranscriptSkipped
+		silent[i].VisionVersion = ai.VisionVersion("v|uji")
+		silent[i].VisionJSON = `{"produk":"botol serum","aksi":"menuang serum ke telapak tangan","awal":"tangan memegang botol","akhir":"serum di telapak tangan"}`
+		waiting[i].TranscriptStatus = store.TranscriptQueued
+	}
+	clips := slices.Concat(spoken, silent, waiting)
+	for i := range clips {
+		clips[i].DurationSec = 3
+	}
+	drafts := []store.Draft{draft(1, waiting...), draft(2, spoken...), draft(3, silent...)}
+	f := &fakeJudge{cache: map[string]string{}}
+	judge := DraftJudge{Ranker: f, Cache: f, FPS: 30, Version: "v|uji"}
+	if _, err := (DraftJudge{Cache: f, FPS: 30, Version: "v|uji"}).RankDrafts(t.Context(), drafts, clips); !errors.Is(err, ErrDraftUncached) {
+		t.Fatalf("tanpa penilai dan cache = %v", err)
+	}
+	ranks, err := judge.RankDrafts(t.Context(), drafts, clips)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ranks[0].ID != 2 || ranks[0].Provisional || ranks[2].ID != 1 || !ranks[2].Provisional {
+		t.Fatalf("urutan bukti = %+v", ranks)
+	}
+	if ranks[1].ID != 3 || ranks[1].Score == nil || ranks[1].Aspects["cerita"] != 70 {
+		t.Fatalf("draf tanpa ucapan = %+v", ranks[1])
+	}
+	if _, err := judge.RankDrafts(t.Context(), drafts, clips); err != nil || f.calls != 1 {
+		t.Fatalf("penilaian ulang = %d panggilan, %v", f.calls, err)
+	}
+}
+
+func TestDraftArc(t *testing.T) {
+	clips := []store.Clip{
+		clip(1, store.SegmentHook, 1, "mau kulit cerah tujuh hari", "harganya lima puluh ribu"),
+		clip(2, store.SegmentBody, 1, "serum ini ringan dipakai", "harganya seratus ribu"),
+		clip(3, store.SegmentCTA, 1, "klik keranjang kuning sekarang", "ambil panci anti lengket"),
+		clip(4, store.SegmentHook, 2), clip(5, store.SegmentBody, 2),
+		clip(6, store.SegmentBody, 3),
+		clip(7, store.SegmentBody, 4),
+	}
+	for i := range clips {
+		clips[i].DurationSec = 3
+		if len(clips[i].TranscriptSegments) == 0 {
+			clips[i].HasAudio, clips[i].TranscriptStatus = false, store.TranscriptSkipped
+			clips[i].VisionVersion = ai.VisionVersion("v|uji")
+		}
+	}
+	clips[3].VisionJSON = `{"produk":"botol serum merah","aksi":"memegang botol","awal":"tangan","akhir":"tangan","detik_sampel":[0.5,1.5],"sampel":[{"frame":1,"status":"terlihat"},{"frame":2,"status":"terlihat"}]}`
+	clips[4].VisionJSON = `{"produk":"panci anti lengket","aksi":"menggoreng telur","awal":"dapur","akhir":"dapur","detik_sampel":[0.5,1.5],"sampel":[{"frame":1,"status":"terlihat"},{"frame":2,"status":"terlihat"}]}`
+	clips[5].HasAudio, clips[5].TranscriptStatus, clips[5].VisionVersion = true, store.TranscriptQueued, ""
+	clips[6].VisionJSON = `{"produk":"botol serum","aksi":"menuang serum","awal":"tangan memegang botol","akhir":"serum di tangan"}`
+	issue := func(code string, from int, a string, to int, b string) ai.StoryIssue {
+		return ai.StoryIssue{PairIssue: ai.PairIssue{Code: code, QuoteA: a, QuoteB: b}, From: from, To: to}
+	}
+	unanswered := issue("janji_tak_terjawab", 1, "kulit cerah tujuh hari", 0, "")
+	price := issue("fakta_bertentangan", 1, "harganya lima puluh ribu", 2, "harganya seratus ribu")
+	detached := issue("cta_lepas", 0, "", 3, "ambil panci anti lengket")
+	full := []store.Clip{clips[0], clips[1], clips[2]}
+	rank := func(t *testing.T, story int, arc *ai.StoryArc, used ...store.Clip) DraftRank {
+		t.Helper()
+		f := &fakeJudge{cache: map[string]string{}, arc: arc, story: story}
+		judge := DraftJudge{Ranker: f, Cache: f, FPS: 30, Version: "v|uji"}
+		drafts := []store.Draft{draft(1, used...)}
+		ranks, err := judge.RankDrafts(t.Context(), drafts, clips)
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, err := judge.RankDrafts(t.Context(), drafts, clips)
+		if err != nil || f.calls != 1 || !reflect.DeepEqual(again[0].Arc, ranks[0].Arc) {
+			t.Fatalf("hasil tersimpan berbeda: %+v, %d panggilan, %v", again, f.calls, err)
+		}
+		return ranks[0]
+	}
+	codesOf := func(r DraftRank) []string {
+		got := []string{}
+		if r.Arc != nil {
+			for _, is := range r.Arc.Issues {
+				got = append(got, is.Code)
+			}
+		}
+		return got
+	}
+
+	r := rank(t, 90, &ai.StoryArc{Summary: "Serum untuk kulit cerah.", Promise: "kulit cerah tujuh hari", Body: "menepati", CTA: "nyambung", Issues: []ai.StoryIssue{unanswered}}, full...)
+	if r.Aspects["cerita"] != 65 || r.Arc.Body != "meleset" || r.Arc.Promise != "kulit cerah tujuh hari" || r.Arc.CTA != "nyambung" || r.Review != 1 || r.Arc.Issues[0].Reason == "" {
+		t.Errorf("janji tak terjawab = %+v, %+v", r, r.Arc)
+	}
+	if r := rank(t, 40, &ai.StoryArc{Issues: []ai.StoryIssue{unanswered}}, full...); r.Aspects["cerita"] != 40 {
+		t.Errorf("nilai rendah tidak boleh naik: %d", r.Aspects["cerita"])
+	}
+	plain := rank(t, 0, nil, full...)
+	if plain.Arc != nil || plain.Aspects["cerita"] != 70 {
+		t.Errorf("tanpa alur = %+v", plain)
+	}
+	if r := rank(t, 0, &ai.StoryArc{Promise: "janji karangan model", Body: "menepati", CTA: "entah"}, full...); r.Arc != nil || *r.Score != *plain.Score {
+		t.Errorf("alur tanpa bukti = %+v", r)
+	}
+	r = rank(t, 0, &ai.StoryArc{CTA: "nyambung", Issues: []ai.StoryIssue{detached}}, full...)
+	if !slices.Equal(codesOf(r), []string{"cta_lepas"}) || r.Arc.CTA != "lepas" || r.Review != 2 || r.Arc.Issues[0].Segment != 3 || r.Arc.Issues[0].Other != 0 {
+		t.Errorf("cta lepas = %+v, %+v", r, r.Arc)
+	}
+	if !slices.Contains(plain.Warnings, "Alur cerita belum dinilai") || slices.Contains(r.Warnings, "Alur cerita belum dinilai") {
+		t.Errorf("catatan alur = %q, %q", plain.Warnings, r.Warnings)
+	}
+	repeated := issue("pengulangan", 1, "kulit cerah tujuh hari", 3, "klik keranjang kuning")
+	r = rank(t, 0, &ai.StoryArc{Issues: []ai.StoryIssue{price, repeated}}, full...)
+	if r.Arc.Issues[0].Segment != 1 || r.Arc.Issues[0].Other != 2 || r.Arc.Issues[1].Segment != 3 || r.Arc.Issues[1].Other != 1 {
+		t.Errorf("pasangan segmen = %+v", r.Arc)
+	}
+	r = rank(t, 0, &ai.StoryArc{Summary: "Serum dan panci.", Promise: "botol serum merah", Body: "menepati"}, clips[3], clips[4])
+	if r.Arc.Promise != "" || r.Arc.Body != "" {
+		t.Errorf("janji dari gambar = %+v", r.Arc)
+	}
+
+	for name, tc := range map[string]struct {
+		used   []store.Clip
+		issues []ai.StoryIssue
+		want   []string
+	}{
+		"kutipan karangan":      {full, []ai.StoryIssue{issue("janji_tak_terjawab", 1, "kulit glowing semalam", 0, "")}, []string{}},
+		"segmen di luar draf":   {full, []ai.StoryIssue{issue("penutup_dini", 3, "klik keranjang kuning", 0, ""), issue("rujukan_hilang", 0, "", 4, "x y z")}, []string{}},
+		"segmen terbalik":       {full, []ai.StoryIssue{issue("fakta_bertentangan", 2, "harganya seratus ribu", 1, "harganya lima puluh ribu")}, []string{}},
+		"kode tidak dikenal":    {full, []ai.StoryIssue{issue("membosankan", 1, "kulit cerah", 2, "serum ini"), issue("visual_putus", 1, "kulit cerah tujuh", 2, "serum ini ringan")}, []string{}},
+		"kode ganda":            {full, []ai.StoryIssue{unanswered, unanswered}, []string{"janji_tak_terjawab"}},
+		"paling banyak tiga":    {full, []ai.StoryIssue{unanswered, price, detached, issue("penutup_dini", 2, "harganya seratus ribu", 0, "")}, []string{"janji_tak_terjawab", "fakta_bertentangan", "cta_lepas"}},
+		"cta bukan segmen cta":  {full, []ai.StoryIssue{issue("cta_lepas", 0, "", 2, "serum ini ringan")}, []string{}},
+		"satu segmen":           {full[:1], []ai.StoryIssue{unanswered}, []string{}},
+		"transkrip belum ada":   {[]store.Clip{clips[0], clips[5]}, []ai.StoryIssue{unanswered}, []string{}},
+		"hanya gambaran klip":   {[]store.Clip{clips[0], clips[6]}, []ai.StoryIssue{unanswered, issue("rujukan_hilang", 0, "", 2, "menuang serum")}, []string{}},
+		"gambaran tak dikutip":  {[]store.Clip{clips[6], clips[1]}, []ai.StoryIssue{issue("penutup_dini", 1, "menuang serum", 0, "")}, []string{}},
+		"tanpa cta tetap dapat": {full[:2], []ai.StoryIssue{price}, []string{"fakta_bertentangan"}},
+		"ucapan dari gambar":    {[]store.Clip{clips[3], clips[4]}, []ai.StoryIssue{issue("pengulangan", 1, "botol serum merah", 2, "panci anti lengket"), issue("rujukan_hilang", 0, "", 2, "panci anti lengket")}, []string{}},
+	} {
+		if r := rank(t, 0, &ai.StoryArc{CTA: "lemah", Issues: tc.issues}, tc.used...); !slices.Equal(codesOf(r), tc.want) {
+			t.Errorf("%s = %v, ingin %v", name, codesOf(r), tc.want)
+		} else if len(tc.used) < 3 && r.Arc != nil && r.Arc.CTA != "" {
+			t.Errorf("%s: vonis CTA tanpa segmen CTA = %q", name, r.Arc.CTA)
+		}
+	}
+
+	r = rank(t, 95, &ai.StoryArc{Issues: []ai.StoryIssue{price}}, full...)
+	capped := *r.Score
+	if capped > brokenArcScore || r.Aspects["cerita"] != 0 {
+		t.Errorf("fakta bertentangan = %d, %+v", capped, r.Aspects)
+	}
+	good := 100
+	r.Joins, r.JoinCount, r.coverage = []DraftJoin{{After: 1, Score: &good}, {After: 2, Score: &good}}, 2, 1
+	r.applyVisualReview("")
+	if !r.VisualUpdated || *r.Score != brokenArcScore*(40+60*r.Evidence/100)/100 {
+		t.Errorf("batas hilang setelah tinjauan gambar: %+v", r)
+	}
+
+	r = rank(t, 95, &ai.StoryArc{Issues: []ai.StoryIssue{issue("produk_beda", 1, "botol serum merah", 2, "panci anti lengket")}}, clips[3], clips[4])
+	if !slices.Equal(codesOf(r), []string{"produk_beda"}) || !r.Arc.Issues[0].Visual || r.Aspects["cerita"] != 100-visualArcWeight || r.Arc.broken {
+		t.Errorf("bukti gambar = %+v, %+v", r, r.Arc)
+	}
+	for _, code := range []string{"produk_beda", "fakta_bertentangan", "pengulangan", "janji_tak_terjawab", "penutup_dini", "rujukan_hilang", "pembuka_ganda", "cta_lepas"} {
+		if _, ok := arcCode(code); !ok || !strings.Contains(ai.DraftSystemPrompt, "\n- "+code+": ") {
+			t.Errorf("kode %s tidak sinkron dengan prompt", code)
+		}
+	}
+}
+
+func TestSceneEvidence(t *testing.T) {
+	c := clip(1, store.SegmentBody, 1)
+	c.DurationSec = 3
+	c.TranscriptSegments = []subtitle.Segment{{Start: -0.02, End: 1, Text: "serum ini"}, {Start: 1, End: 3.4, Text: "bikin cerah"}}
+	blank := ClipVision{Visual: ai.Visual{Times: []float64{0.5}, Samples: []ai.VisualSample{{Frame: 1, Status: "absen"}}}}
+	shown := ClipVision{Visual: ai.Visual{Product: "botol serum", Times: []float64{0.5}, Samples: []ai.VisualSample{{Frame: 1, Status: "terlihat"}}}}
+	for name, tc := range map[string]struct {
+		in, out  int
+		vision   ClipVision
+		speech   []timedText
+		partial  bool
+		coverage float64
+		gap      bool
+	}{
+		"transkrip lewat akhir klip": {0, 90, shown, []timedText{{0, 1, "serum ini"}, {1, 3, "bikin cerah"}}, false, 1, false},
+		"batas meleset dua frame":    {2, 88, shown, []timedText{{0, 0.933, "serum ini"}, {0.933, 2.867, "bikin cerah"}}, false, 1, false},
+		"sisa ucapan sekejap":        {0, 32, shown, []timedText{{0, 1, "serum ini"}}, false, 1, false},
+		"ucapan terpotong":           {0, 60, shown, []timedText{{0, 1, "serum ini"}}, true, 0.7, true},
+		"gambar tanpa deskripsi":     {0, 90, blank, []timedText{{0, 1, "serum ini"}, {1, 3, "bikin cerah"}}, false, 0.74, false},
+	} {
+		s := sceneEvidence(store.DraftSegment{DraftCut: store.DraftCut{ClipID: 1, InFrame: tc.in, OutFrame: tc.out, Volume: 1}}, 0, 30, c, func(int64) ClipVision { return tc.vision })
+		if !slices.Equal(s.Speech, tc.speech) || s.Partial != tc.partial || math.Abs(s.coverage-tc.coverage) > 1e-9 || s.gap() != tc.gap {
+			t.Errorf("%s = %+v, gap %v", name, s, s.gap())
+		}
+	}
+	silent := store.DraftSegment{DraftCut: store.DraftCut{ClipID: 1, OutFrame: 90}}
+	blank.Action = "menuang serum"
+	if s := sceneEvidence(silent, 0, 30, c, func(int64) ClipVision { return blank }); s.Context == "" || s.coverage != 0.35 || !s.gap() {
+		t.Errorf("gambar tanpa deskripsi = %+v", s)
+	}
+	if s := sceneEvidence(silent, 0, 30, c, func(int64) ClipVision { return shown }); s.Context != "" || s.coverage != 1 || s.gap() {
+		t.Errorf("gambar berdeskripsi = %+v", s)
+	}
+}
+
+func TestSimilar(t *testing.T) {
+	const line = "serum vitamin c ini bikin wajah cerah dalam tujuh hari harganya seratus ribu"
+	const long = "habis makan gorengan perut sering begah terus rasanya bingung harus minum apa supaya cepat enteng lagi sebelum tidur malam dan besok pagi bangun segar"
+	const pour = `{"produk":"botol serum","aksi":"menuang serum ke telapak tangan","latar":"kamar mandi","awal":"tangan memegang botol","akhir":"serum di telapak tangan"}`
+	silent := func(id int64, vision string) store.Clip {
+		c := clip(id, store.SegmentBody, int(id))
+		c.HasAudio, c.TranscriptStatus = false, store.TranscriptSkipped
+		c.VisionVersion, c.VisionJSON = ai.VisionVersion("v|uji"), vision
+		return c
+	}
+	spoken := func(id int64, text string) store.Clip { return clip(id, store.SegmentBody, int(id), text) }
+	first := int64(1)
+	duplicate, ignored := spoken(2, line), spoken(2, line)
+	duplicate.DuplicateOf, ignored.DuplicateIgnored = &first, true
+	kept := silent(2, pour)
+	kept.DuplicateIgnored = true
+
+	for name, tc := range map[string]struct {
+		a, b  store.Clip
+		looks [][2]int64
+		want  string
+	}{
+		"take sama salah dengar": {spoken(1, line), spoken(2, "nah serum vitamin c ini bikin muka cerah dalam tujuh hari harganya seratus ribu ya"), nil, LikeSpeech},
+		"harga beda":             {spoken(1, line), spoken(2, "serum vitamin c ini bikin wajah cerah dalam tujuh hari harganya dua ratus ribu"), nil, ""},
+		"dibantah":               {spoken(1, line), spoken(2, "serum vitamin c ini tidak bikin wajah cerah dalam tujuh hari harganya seratus ribu"), nil, ""},
+		"kalimat lain":           {spoken(1, line), spoken(2, "banyak orang salah pilih sabun muka sampai kulitnya kering dan mengelupas"), nil, ""},
+		"pendek sama persis":     {spoken(1, "klik keranjang kuning sekarang"), spoken(2, "klik keranjang kuning sekarang ya"), nil, LikeSpeech},
+		"pendek beda kata":       {spoken(1, "klik keranjang kuning sekarang"), spoken(2, "klik keranjang oranye sekarang"), nil, ""},
+		"terlalu pendek":         {spoken(1, "klik sekarang"), spoken(2, "klik sekarang"), nil, ""},
+		"jenis kulit beda":       {spoken(1, "buat kamu yang punya kulit kering wajib coba serum ini"), spoken(2, "buat kamu yang punya kulit berminyak wajib coba serum ini"), nil, ""},
+		"jenis kulit panjang":    {spoken(1, long+" apalagi kulit kering"), spoken(2, long+" apalagi kulit berminyak"), nil, ""},
+		"kandungan beda":         {spoken(1, long+" pakai serum vitamin c"), spoken(2, long+" pakai serum vitamin e"), nil, ""},
+		"warna beda":             {spoken(1, "lipstik ini bikin bibir merah sepanjang hari tanpa lengket"), spoken(2, "lipstik ini bikin bibir cerah sepanjang hari tanpa lengket"), nil, ""},
+		"bantahan pindah":        {spoken(1, long+" bukan karena pedas tapi karena santan"), spoken(2, long+" bukan karena santan tapi karena pedas"), nil, ""},
+		"dibantah percakapan":    {spoken(1, line), spoken(2, "serum vitamin c ini kagak bikin wajah cerah dalam tujuh hari harganya seratus ribu"), nil, ""},
+		"larangan beda":          {spoken(1, "jangan beli serum vitamin ini kalau kulit kering"), spoken(2, "belum beli serum vitamin ini kalau kulit kering"), nil, ""},
+		"bonus beda":             {spoken(1, line), spoken(2, line+" gratis satu"), nil, ""},
+		"naskah panjang beda":    {spoken(1, strings.Repeat(long+" ", 8)+"pakai sabun"), spoken(2, strings.Repeat(long+" ", 8)+"pakai toner"), nil, ""},
+		"salah dengar":           {spoken(1, "krim ini bikin kulit perih waktu dipakai malam hari"), spoken(2, "krim ini bikin kulitnya pedih waktu dipakai malam hari"), nil, LikeSpeech},
+		"kata percakapan":        {spoken(1, "habis makan gorengan perut langsung begah terus bingung harus minum apa malam ini"), spoken(2, "habis makan gorengan perut langsung begah terus bingung mesti minum apa malam ini"), nil, LikeSpeech},
+		"ejaan angka beda":       {spoken(1, line+" diskon lima puluh persen"), spoken(2, "serum vitamin c ini bikin wajah cerah dalam 7 hari harganya Rp100.000 diskon 50%"), nil, LikeSpeech},
+		"ejaan ingkar beda":      {spoken(1, "serum ini nggak bikin kulit kering atau iritasi"), spoken(2, "serum ini ngga bikin kulit kering atau iritasi"), nil, LikeSpeech},
+		"awalan berlawanan":      {spoken(1, long+" krim ini mengencangkan kulit"), spoken(2, long+" krim ini mengeringkan kulit"), nil, ""},
+		"khasiat mirip ejaan":    {spoken(1, long+" krim ini melembapkan kulit"), spoken(2, long+" krim ini melembutkan kulit"), nil, ""},
+		"huruf depan hilang":     {spoken(1, long+" hemat uang"), spoken(2, long+" hemat ruang"), nil, ""},
+		"tambahan promo":         {spoken(1, long), spoken(2, long+" voucher diskon"), nil, ""},
+		"tambahan sasaran":       {spoken(1, line), spoken(2, line+" aman ibu hamil"), nil, ""},
+		"promo tertukar":         {spoken(1, line+" beli dua gratis satu"), spoken(2, line+" beli satu gratis dua"), nil, ""},
+		"harga tertukar":         {spoken(1, long+" serum 50rb toner 80rb"), spoken(2, long+" serum 80rb toner 50rb"), nil, ""},
+		"kata longgar":           {spoken(1, line), spoken(2, "nah serum vitamin c ini memang bikin wajahmu cerah dalam tujuh hari kan harganya seratus ribu rupiah"), nil, LikeSpeech},
+		"kata terulang":          {spoken(1, line), spoken(2, "serum serum vitamin c ini bikin wajah cerah dalam tujuh hari harganya seratus ribu"), nil, LikeSpeech},
+		"kata terpisah":          {spoken(1, line+" cepat checkout skincare ini"), spoken(2, line+" cepat check out skin care ini"), nil, LikeSpeech},
+		"satuan singkat":         {spoken(1, line+" isi 30 ml dipakai 2x sehari"), spoken(2, line+" isi tiga puluh mililiter di pakai dua kali sehari"), nil, LikeSpeech},
+		"sudah ditandai sama":    {spoken(1, line), duplicate, [][2]int64{{1, 2}}, ""},
+		"ditandai berbeda":       {spoken(1, line), ignored, [][2]int64{{1, 2}}, LikeSpeech},
+		"gambar tetap dipisah":   {silent(1, pour), kept, [][2]int64{{1, 2}}, ""},
+		"gambar dari deskripsi":  {silent(1, pour), silent(2, strings.Replace(pour, "kamar mandi", "kamar", 1)), nil, LikeVisual},
+		"hasil beda":             {silent(1, strings.Replace(pour, "telapak tangan", "pipi berjerawat", 1)), silent(2, strings.Replace(pour, "telapak tangan", "pipi mulus", 1)), nil, ""},
+		"produk beda":            {silent(1, pour), silent(2, strings.Replace(pour, "botol serum", "botol toner", 1)), nil, ""},
+		"produk tidak tampak":    {silent(1, pour), silent(2, strings.Replace(pour, "botol serum", "", 1)), nil, ""},
+		"produk lebih rinci":     {silent(1, pour), silent(2, strings.Replace(pour, "botol serum", "botol serum kaca bening", 1)), nil, LikeVisual},
+		"produk beda isi":        {silent(1, pour), silent(2, strings.Replace(pour, "botol serum", "botol serum retinol", 1)), nil, ""},
+		"talent beda":            {silent(1, strings.Replace(pour, "{", `{"talent":"wanita muda",`, 1)), silent(2, strings.Replace(pour, "{", `{"talent":"pria muda",`, 1)), nil, ""},
+		"talent sama":            {silent(1, strings.Replace(pour, "{", `{"talent":"wanita muda",`, 1)), silent(2, strings.Replace(pour, "{", `{"talent":"perempuan muda",`, 1)), nil, LikeVisual},
+		"aksi lain":              {silent(1, pour), silent(2, strings.Replace(pour, "menuang serum ke telapak tangan", "mengoles krim pada pipi", 1)), nil, ""},
+		"gambar dari rekaman":    {spoken(1, line), spoken(2, "banyak orang salah pilih sabun muka sampai kulitnya kering dan mengelupas"), [][2]int64{{2, 1}}, LikeVisual},
+	} {
+		got := Similar([]store.Clip{tc.a, tc.b}, "v|uji", tc.looks)
+		if tc.want == "" && (got == nil || len(got) != 0) || tc.want != "" && !slices.Equal(got, []Likeness{{1, 2, tc.want}}) {
+			t.Errorf("%s = %+v, ingin %q", name, got, tc.want)
+		}
+	}
+	want := []Likeness{{1, 3, LikeVisual}, {2, 3, LikeVisual}}
+	if got := Similar([]store.Clip{silent(1, pour), kept, silent(3, pour)}, "v|uji", nil); !slices.Equal(got, want) {
+		t.Errorf("klip yang ditandai berbeda = %+v, ingin %+v", got, want)
+	}
+}
+
+func TestWordsOf(t *testing.T) {
+	for in, want := range map[string]string{
+		"tujuh hari":                       "7 hari",
+		"sebelas belas":                    "11 belas",
+		"seratus dua puluh lima ribu":      "125000",
+		"Rp125.000":                        "rp 125000",
+		"125rb":                            "125000",
+		"dua juta lima ratus ribu rupiah":  "2500000 rupiah",
+		"seribu lima ratus":                "1500",
+		"dua ribu dua puluh enam":          "2026",
+		"seratus ribu dua botol":           "100000 2 botol",
+		"dua tiga hari":                    "2 3 hari",
+		"dua puluh lima belas":             "20 15",
+		"diskon 50%":                       "diskon 50 persen",
+		"dua ratus ribu lima puluh persen": "200000 50 persen",
+		"ribuan orang, ratus ribu":         "ribuan orang ratus ribu",
+		"99999999999999999999999999999999": "99999999999999999999999999999999",
+	} {
+		if got := strings.Join(wordsOf(in), " "); got != want {
+			t.Errorf("wordsOf(%q) = %q, ingin %q", in, got, want)
+		}
+	}
+}
+
+func TestTwins(t *testing.T) {
+	clips := []store.Clip{
+		clip(1, store.SegmentHook, 1, "hook satu"), clip(2, store.SegmentHook, 2, "hook satu"), clip(3, store.SegmentHook, 3, "hook tiga"),
+		clip(4, store.SegmentBody, 1, "body satu"), clip(5, store.SegmentBody, 2, "body dua"), clip(6, store.SegmentBody, 3, "body satu"),
+	}
+	for i := range clips {
+		clips[i].DurationSec = 3
+	}
+	clips[5].DuplicateOf = &clips[3].ID
+	twins := NewTwins(30, clips, []Likeness{{1, 2, LikeSpeech}, {1, 3, LikeVisual}})
+	base := draft(1, clips[0], clips[3])
+	edit := func(d store.Draft, change func(*store.DraftSegment)) store.Draft {
+		change(&d.Segments[0])
+		return d
+	}
+	split := draft(2, clips[0], clips[0], clips[3])
+	split.Segments[0].OutFrame, split.Segments[1].InFrame = 40, 40
+	for name, tc := range map[string]struct {
+		other store.Draft
+		want  Sameness
+	}{
+		"susunan sama":       {draft(2, clips[0], clips[3]), SameCut},
+		"take ucapan mirip":  {draft(2, clips[1], clips[3]), SameCut},
+		"gambar mirip":       {draft(2, clips[2], clips[3]), SameLook},
+		"rekaman duplikat":   {draft(2, clips[0], clips[5]), SameCut},
+		"body lain":          {draft(2, clips[0], clips[4]), Different},
+		"urutan dibalik":     {draft(2, clips[3], clips[0]), Different},
+		"tambah segmen":      {draft(2, clips[0], clips[3], clips[4]), Different},
+		"geser sedikit":      {edit(draft(2, clips[0], clips[3]), func(s *store.DraftSegment) { s.InFrame = 9 }), SameCut},
+		"rentang setengah":   {edit(draft(2, clips[0], clips[3]), func(s *store.DraftSegment) { s.OutFrame = 45 }), Different},
+		"dibelah tanpa ubah": {split, SameCut},
+		"kosong":             {store.Draft{ID: 2}, Different},
+	} {
+		if got := twins.Compare(base, tc.other); got != tc.want {
+			t.Errorf("%s = %v, ingin %v", name, got, tc.want)
+		}
+		if got := twins.Compare(tc.other, base); got != tc.want {
+			t.Errorf("%s dibalik = %v, ingin %v", name, got, tc.want)
+		}
+	}
+	mute := func(s *store.DraftSegment) { s.Volume = 0 }
+	if got := twins.Compare(edit(draft(1, clips[0], clips[3]), mute), edit(draft(2, clips[1], clips[3]), mute)); got != SameLook {
+		t.Errorf("ucapan mirip yang dibisukan = %v", got)
+	}
+	if got := twins.Compare(edit(draft(1, clips[0], clips[3]), mute), edit(draft(2, clips[2], clips[3]), mute)); got != SameCut {
+		t.Errorf("gambar mirip yang dibisukan = %v", got)
+	}
+
+	drafts := []store.Draft{base, draft(2, clips[1], clips[3]), draft(3, clips[2], clips[3]), draft(4, clips[0], clips[4])}
+	ranks := []DraftRank{{ID: 1}, {ID: 4}, {ID: 2}, {ID: 3}}
+	twins.Note(ranks, drafts)
+	for i, want := range [][]string{nil, nil, {"Susunan klip hampir sama dengan “Draf 1”"}, {"Klip yang dipakai mirip dengan “Draf 1”"}} {
+		if !slices.Equal(ranks[i].Warnings, want) {
+			t.Errorf("catatan peringkat %d = %q, ingin %q", i+1, ranks[i].Warnings, want)
+		}
 	}
 }

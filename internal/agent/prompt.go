@@ -12,7 +12,9 @@ import (
 
 // PromptVersion hanya dicatat di log awal giliran untuk menelusuri
 // perubahan perilaku; tidak disimpan di database.
-const PromptVersion = "asisten-v9"
+const PromptVersion = "asisten-v10"
+
+const maxSimilarPairs = 20
 
 // FinalNote ditambahkan ke pesan sistem saat alat tidak tersedia lagi
 // (batas langkah, ronde, atau waktu giliran tercapai).
@@ -313,6 +315,16 @@ func stateText(s *snapshot, nameMax, rows int) string {
 	}
 	if len(dups) > 0 {
 		b.WriteString("duplikat: " + strings.Join(dups, ", ") + "\n")
+	}
+	if len(s.similar) > 0 {
+		var pairs []string
+		for _, l := range s.similar[:min(len(s.similar), maxSimilarPairs)] {
+			pairs = append(pairs, fmt.Sprintf("%s ~ %s (%s)", byID[l.A].Label, byID[l.B].Label, l.Basis))
+		}
+		if rest := len(s.similar) - len(pairs); rest > 0 {
+			pairs = append(pairs, fmt.Sprintf("dan %d pasangan lain", rest))
+		}
+		b.WriteString("mirip (boleh dipakai, bukan duplikat): " + strings.Join(pairs, ", ") + "\n")
 	}
 	b.WriteString("</keadaan_proyek>")
 	return b.String()

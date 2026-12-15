@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -19,6 +20,7 @@ type guardEntry struct {
 	step     int
 	count    int
 	proposed bool
+	basis    string
 }
 
 // openCall adalah tool call yang belum punya pesan tool.
@@ -52,6 +54,48 @@ type turn struct {
 	forceFinal  bool
 	stuck       bool
 	done        bool
+	heldSimilar bool
+	heldReview  bool
+	held        []ai.ToolCall
+	heldRound   int
+	aiDown      bool
+}
+
+const (
+	heldNote   = "Kartu belum ditampilkan."
+	reviewLead = "Tinjauan menemukan "
+	basisLead  = "\nRevisi klip: "
+)
+
+const similarAdvice = " " + heldNote + " Pilih klip dengan ucapan berbeda, ubah urutan, atau pakai rentang lain. " +
+	"Jika bahan tidak cukup, ajukan hanya versi yang benar-benar berbeda atau satu draf lewat susun_draf, lalu jelaskan alasannya. " +
+	"Jika pengguna memang ingin membandingkan take, kirim ulang susunan yang sama supaya kartu tampil dengan catatan."
+
+const minReviseTime = 90 * time.Second
+
+func (t *turn) remaining() time.Duration {
+	return t.r.lim.TurnBudget - time.Duration(t.activeMS())*time.Millisecond
+}
+
+func (t *turn) canRevise() bool {
+	lim := t.r.lim
+	return !t.stuck && !t.forceFinal && t.steps+2 <= lim.MaxSteps && t.rounds < lim.MaxRounds && t.remaining() >= minReviseTime
+}
+
+func guardKey(c store.AgentToolCall) string {
+	return c.Name + "\x00" + canonicalJSON(c.Arguments)
+}
+
+func (t *turn) hold(round int, c store.AgentToolCall, review bool, basis string) {
+	if t.heldRound != round {
+		t.held = nil
+	}
+	t.held, t.heldRound = append(t.held, ai.ToolCall{Name: c.Name, Arguments: c.Arguments}), round
+	t.heldReview = t.heldReview || review
+	t.heldSimilar = t.heldSimilar || !review
+	if g := t.guard[guardKey(c)]; g != nil {
+		g.basis = basis
+	}
 }
 
 func (r *Runner) newTurn(ctx context.Context, run store.AgentRun) *turn {
@@ -156,18 +200,33 @@ func (t *turn) loadRunState() error {
 	if err != nil {
 		return err
 	}
-	n := 0
+	n, round := 0, 0
+	drafts := map[string]store.AgentToolCall{}
 	for _, m := range msgs {
+		if c, ok := drafts[m.ToolCallID]; ok && m.Role == "tool" && m.OK && !proposed[c.ID] && strings.Contains(m.Content, heldNote) {
+			basis := ""
+			if i := strings.LastIndex(m.Content, basisLead); i >= 0 {
+				basis = m.Content[i+len(basisLead):]
+			}
+			t.hold(round, c, strings.HasPrefix(m.Content, reviewLead), basis)
+		}
 		if m.Role != "assistant" {
 			continue
 		}
+		round++
 		changed := false
 		for _, c := range m.ToolCalls {
 			t.callIDs[c.ID] = true
+			if c.Name == "susun_draf" || c.Name == "susun_alternatif" {
+				drafts[c.ID] = c
+				if proposed[c.ID] {
+					t.held, t.heldSimilar, t.heldReview = nil, false, false
+				}
+			}
 			changed = changed || ran[c.ID]
 			n++
 			if _, ok := registry[c.Name]; ok {
-				key := c.Name + "\x00" + canonicalJSON(c.Arguments)
+				key := guardKey(c)
 				g := t.guard[key]
 				if g == nil {
 					g = &guardEntry{step: n}
@@ -181,6 +240,7 @@ func (t *turn) loadRunState() error {
 			t.forgetReads()
 		}
 	}
+	t.heldRound = 0
 	return nil
 }
 
@@ -454,13 +514,19 @@ func (t *turn) think() {
 			t.fail(err)
 			return
 		}
-		remaining := lim.TurnBudget - time.Duration(t.activeMS())*time.Millisecond
+		remaining := t.remaining()
+		force := t.forceFinal || t.steps >= lim.MaxSteps || t.rounds >= lim.MaxRounds ||
+			remaining < 30*time.Second || t.stuck
+		if force && len(t.held) > 0 {
+			if !t.showHeld(snap) {
+				return
+			}
+			continue
+		}
 		if remaining <= 0 {
 			t.finish(store.RunGagal, fmt.Sprintf("Waktu giliran habis (%s).", fmtDuration(lim.TurnBudget)))
 			return
 		}
-		force := t.forceFinal || t.steps >= lim.MaxSteps || t.rounds >= lim.MaxRounds ||
-			remaining < 30*time.Second || t.stuck
 		msgs, err := t.buildHistory(snap, force)
 		if err != nil {
 			t.fail(err)
@@ -493,7 +559,14 @@ func (t *turn) think() {
 		t.rounds++
 		t.dRounds++
 		if err != nil {
-			t.finish(store.RunGagal, t.pesanRamah(err, budgetHit))
+			failure := t.pesanRamah(err, budgetHit)
+			if len(t.held) > 0 {
+				t.aiDown = true
+				if !t.showHeld(snap) {
+					return
+				}
+			}
+			t.finish(store.RunGagal, failure)
 			return
 		}
 
@@ -527,7 +600,7 @@ func (t *turn) think() {
 			t.finish(store.RunGagal, "AI tidak menyelesaikan jawaban.")
 			return
 		}
-		if !t.handleCalls(snap, content, reply.ToolCalls) {
+		if !t.handleCalls(snap, content, reply.ToolCalls, false) {
 			return
 		}
 	}
@@ -544,9 +617,18 @@ func (t *turn) appendAssistant(content string, calls []store.AgentToolCall, fina
 	})
 }
 
+func (t *turn) showHeld(snap *snapshot) bool {
+	held := t.held
+	for i := range held {
+		held[i].ID = fmt.Sprintf("call_%d_%d_0%d", t.run.ID, t.rounds, i+1)
+	}
+	t.held, t.forceFinal = nil, true
+	return t.handleCalls(snap, "", held, true)
+}
+
 // handleCalls menjalankan tool call satu ronde. false = giliran berhenti
 // (selesai, menunggu persetujuan, atau dibatalkan).
-func (t *turn) handleCalls(snap *snapshot, content string, calls []ai.ToolCall) bool {
+func (t *turn) handleCalls(snap *snapshot, content string, calls []ai.ToolCall, replay bool) bool {
 	lim := t.r.lim
 	stored := make([]store.AgentToolCall, len(calls))
 	for i, c := range calls {
@@ -584,7 +666,7 @@ func (t *turn) handleCalls(snap *snapshot, content string, calls []ai.ToolCall) 
 			t.stop()
 			return false
 		}
-		if i >= allowed {
+		if i >= allowed && !replay {
 			label := t.openLabel(c.ID)
 			text := "Dilewati: batas langkah tercapai."
 			if err := t.appendTool(c.ID, c.Name, label, result{Text: text}, 0); err != nil {
@@ -594,9 +676,11 @@ func (t *turn) handleCalls(snap *snapshot, content string, calls []ai.ToolCall) 
 			t.emitStep(c.ID, c.Name, label, "gagal", c.Arguments, text, 0)
 			continue
 		}
-		t.steps++
-		t.dSteps++
-		proposed, ok := t.runCall(snap, c)
+		if !replay {
+			t.steps++
+			t.dSteps++
+		}
+		proposed, ok := t.runCall(snap, c, replay)
 		if !ok {
 			return false
 		}
@@ -652,7 +736,7 @@ func (t *turn) openLabel(id string) string {
 
 // runCall menjalankan satu tool call. proposed = usulan baru dibuat;
 // ok=false = giliran berhenti.
-func (t *turn) runCall(snap *snapshot, c store.AgentToolCall) (proposed, ok bool) {
+func (t *turn) runCall(snap *snapshot, c store.AgentToolCall, replay bool) (proposed, ok bool) {
 	lim := t.r.lim
 	t.lastTool = c.Name
 	tl, known := registry[c.Name]
@@ -671,7 +755,7 @@ func (t *turn) runCall(snap *snapshot, c store.AgentToolCall) (proposed, ok bool
 		return false, done(result{Text: text}, 0)
 	}
 
-	key := c.Name + "\x00" + canonicalJSON(c.Arguments)
+	key := guardKey(c)
 	g := t.guard[key]
 	if g == nil {
 		g = &guardEntry{step: t.steps}
@@ -745,6 +829,11 @@ func (t *turn) runCall(snap *snapshot, c store.AgentToolCall) (proposed, ok bool
 	if prop.NoCard {
 		return false, done(result{Text: prop.Text, OK: true}, ms)
 	}
+	basis := draftBasis(prop.Drafts)
+	if replay && g.basis != basis {
+		return false, done(result{Text: "Klip di draf ini berubah sejak susunannya ditinjau, jadi kartunya tidak ditampilkan. " +
+			"Beri tahu pengguna bahwa draf perlu disusun ulang dengan klip terbaru."}, ms)
+	}
 	args, err := json.Marshal(prop.Args)
 	if err != nil {
 		t.fail(err)
@@ -758,8 +847,16 @@ func (t *turn) runCall(snap *snapshot, c store.AgentToolCall) (proposed, ok bool
 	if denied {
 		return false, done(result{Text: "Usulan yang sama sudah ditolak pengguna di giliran ini. Jangan usulkan lagi; tanyakan apa yang diinginkan."}, ms)
 	}
-	if t.proposals >= lim.MaxProposals {
-		return false, done(result{Text: fmt.Sprintf("Batas %d usulan per giliran tercapai.", lim.MaxProposals)}, ms)
+	waiting := len(t.held)
+	if len(prop.Drafts) > 0 && t.heldRound != t.rounds {
+		waiting = 0
+	}
+	if t.proposals+waiting >= lim.MaxProposals {
+		text := fmt.Sprintf("Batas %d usulan per giliran tercapai.", lim.MaxProposals)
+		if waiting > 0 {
+			text += " Draf yang belum ditampilkan ikut dihitung."
+		}
+		return false, done(result{Text: text}, ms)
 	}
 	effs, err := t.r.d.Store.RunEffects(t.ctx, t.run.ID)
 	if err != nil {
@@ -770,6 +867,30 @@ func (t *turn) runCall(snap *snapshot, c store.AgentToolCall) (proposed, ok bool
 		return false, done(result{Text: fmt.Sprintf("Sudah ada usulan untuk klip yang sama yang belum selesai: «%s». "+
 			"Usulan kedua pasti gagal karena klipnya berubah begitu usulan pertama dijalankan. Tunggu jawaban pengguna, "+
 			"lalu usulkan lagi setelah hasilnya ada. Memotong awal dan akhir klip cukup satu usulan potong_klip.", old.Title)}, ms)
+	}
+	if len(prop.Alike) > 0 {
+		if g.basis != basis && (!t.heldSimilar || t.heldRound == t.rounds) && t.canRevise() {
+			t.hold(t.rounds, c, false, basis)
+			return false, done(result{Text: strings.Join(prop.Alike, " ") + similarAdvice + basisLead + basis, OK: true}, ms)
+		}
+		prop.Warnings = slices.Concat(prop.Alike, prop.Warnings)
+	}
+	if len(prop.Drafts) > 0 {
+		revise := g.basis != basis && (!t.heldReview || t.heldRound == t.rounds)
+		findings, note := t.reviewDrafts(tc, prop.Drafts, revise)
+		if t.ctx.Err() != nil {
+			t.stop()
+			return false, false
+		}
+		ms = time.Since(start).Milliseconds()
+		if len(findings) > 0 && revise && t.canRevise() {
+			t.hold(t.rounds, c, true, basis)
+			return false, done(result{Text: revisionText(findings) + basisLead + basis, OK: true}, ms)
+		}
+		prop.Warnings = append(prop.Warnings, findings...)
+		if note != "" {
+			prop.Detail += "\n\n" + note
+		}
 	}
 	wctx, wcancel := t.wctx()
 	defer wcancel()
@@ -784,6 +905,9 @@ func (t *turn) runCall(snap *snapshot, c store.AgentToolCall) (proposed, ok bool
 	}
 	t.proposals++
 	g.proposed = true
+	if len(prop.Drafts) > 0 && t.heldRound != t.rounds {
+		t.held = nil
+	}
 	t.r.emitEffect(wctx, t.run.ProjectID, eff)
 	t.emitStep(c.ID, c.Name, label, "menunggu_persetujuan", c.Arguments, "", ms)
 	return true, true

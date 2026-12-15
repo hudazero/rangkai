@@ -342,6 +342,17 @@ CREATE TABLE drafts (
 CREATE INDEX drafts_project ON drafts(project_id, id);
 ALTER TABLE outputs ADD COLUMN draft_json TEXT NOT NULL DEFAULT '';
 `,
+	`
+ALTER TABLE projects ADD COLUMN draft_ai_at TEXT;
+ALTER TABLE projects ADD COLUMN draft_rank_last TEXT NOT NULL DEFAULT '';
+CREATE TABLE draft_ranks (
+	project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	input_key TEXT NOT NULL,
+	result TEXT NOT NULL,
+	saved_at TEXT NOT NULL,
+	PRIMARY KEY (project_id, input_key)
+);
+`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {

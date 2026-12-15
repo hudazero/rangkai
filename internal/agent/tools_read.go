@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -298,6 +299,15 @@ func readLihatKlip(_ context.Context, tc *toolCtx, raw json.RawMessage) (result,
 			}
 		}
 		fmt.Fprintf(&b, "duplikat dari: %s\n", dup)
+		var alike []string
+		for _, l := range tc.snap.similar {
+			if l.A == c.ID {
+				alike = append(alike, fmt.Sprintf("%s (%s)", byID[l.B].Label, l.Basis))
+			} else if l.B == c.ID {
+				alike = append(alike, fmt.Sprintf("%s (%s)", byID[l.A].Label, l.Basis))
+			}
+		}
+		fmt.Fprintf(&b, "mirip dengan: %s\n", cmp.Or(strings.Join(alike, ", "), "-"))
 		errText := "-"
 		if c.Error != "" {
 			errText = wrapData("error "+c.Label, c.Error, 300)

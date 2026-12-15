@@ -10,10 +10,23 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"rangkai/internal/score"
 	"rangkai/internal/store"
 	"rangkai/internal/timeline"
+)
+
+const (
+	maxSavedCompare = 30
+	maxFindings     = 6
+	maxCutLine      = 10.0
+	minCutSpeech    = 0.25
+	weakStory       = 50
+	weakJoin        = 40
+	reviewTimeout   = 60 * time.Second
+	reviewReserve   = 75 * time.Second
+	reviewMinimum   = 15 * time.Second
 )
 
 type draftRange struct {
@@ -406,7 +419,7 @@ func prepareDrafts(ctx context.Context, tc *toolCtx, items []draftArgs) (proposa
 		}
 		if len(items) == 1 {
 			fmt.Fprintf(&detail, "\n%s\n\nSimpan untuk pratinjau. Klip asli tetap utuh. Render belum dimulai.", plan.reason)
-			return proposal{Title: fmt.Sprintf("Buat draf “%s” · %.2f dtk", d.Name, duration), Detail: detail.String(), Args: d}, nil
+			return proposal{Title: fmt.Sprintf("Buat draf “%s” · %.2f dtk", d.Name, duration), Detail: detail.String(), Args: d, Drafts: []store.Draft{d}}, nil
 		}
 		fmt.Fprintf(&detail, "%.2f dtk · %s\n\n", duration, plan.reason)
 		drafts[i] = d
@@ -414,8 +427,220 @@ func prepareDrafts(ctx context.Context, tc *toolCtx, items []draftArgs) (proposa
 	if err := store.CheckAlternatives(drafts); err != nil {
 		return proposal{}, argErr("%s", err)
 	}
+	alike, notes, err := similarDrafts(ctx, tc, drafts)
+	if err != nil {
+		return proposal{}, err
+	}
 	detail.WriteString("Jalankan untuk menyimpan semua versi sebagai draf terpisah tanpa render.")
-	return proposal{Title: fmt.Sprintf("Simpan %d alternatif draf", len(drafts)), Detail: detail.String(), Args: drafts}, nil
+	return proposal{Title: fmt.Sprintf("Simpan %d alternatif draf", len(drafts)), Detail: detail.String(), Warnings: notes, Args: drafts, Alike: alike, Drafts: drafts}, nil
+}
+
+func similarDrafts(ctx context.Context, tc *toolCtx, drafts []store.Draft) (alike, notes []string, err error) {
+	twins := score.NewTwins(tc.snap.project.FPS, tc.snap.clips, tc.snap.similar)
+	for i, d := range drafts {
+		for j, other := range drafts[:i] {
+			switch twins.Compare(d, other) {
+			case score.SameCut:
+				alike = append(alike, fmt.Sprintf("Versi %d dan %d hampir sama karena hanya menukar klip mirip atau menggeser sedikit potongan.", j+1, i+1))
+			case score.SameLook:
+				notes = append(notes, fmt.Sprintf("Klip versi %d dan %d mirip.", j+1, i+1))
+			}
+		}
+	}
+	saved, err := tc.r.d.Store.ListDrafts(ctx, tc.pid)
+	if err != nil {
+		return nil, nil, err
+	}
+	saved = saved[:min(len(saved), maxSavedCompare)]
+	refs := make([]store.DraftRef, len(saved))
+	for i, d := range saved {
+		refs[i] = store.DraftRef{ID: d.ID, Revision: d.Revision}
+	}
+	saved, err = tc.r.d.Store.RankingDrafts(ctx, tc.pid, refs)
+	if err != nil && !errors.Is(err, store.ErrDraftConflict) {
+		return nil, nil, err
+	}
+	for i, d := range drafts {
+		for _, other := range saved {
+			if twins.Compare(d, other) == score.SameCut {
+				alike = append(alike, fmt.Sprintf("Versi %d hampir sama dengan draf “%s” yang sudah tersimpan.", i+1, other.Name))
+				break
+			}
+		}
+	}
+	return alike, notes, nil
+}
+
+func cutSpeech(d store.Draft, fps int, byID map[int64]store.Clip) []string {
+	var out []string
+	for i, seg := range d.Segments {
+		c := byID[seg.ClipID]
+		if seg.Volume == 0 || !c.HasAudio || c.TranscriptStatus != store.TranscriptDone {
+			continue
+		}
+		split := func(frame int, edge string) {
+			at := float64(frame) / float64(fps)
+			for _, line := range c.TranscriptSegments {
+				end := min(line.End, c.DurationSec)
+				if end-line.Start <= maxCutLine && at-line.Start >= minCutSpeech && end-at >= minCutSpeech {
+					out = append(out, fmt.Sprintf("Segmen %d (%s) %s di tengah ucapan “%s”. Baris itu berjalan %.2f–%.2f dtk.",
+						i+1, c.Label, edge, truncRunes(strings.TrimSpace(line.Text), 80), line.Start, end))
+					return
+				}
+			}
+		}
+		joined := func(left, right store.DraftSegment) bool {
+			return left.ClipID == right.ClipID && left.OutFrame == right.InFrame && left.Volume > 0 && right.Volume > 0
+		}
+		if i == 0 || !joined(d.Segments[i-1], seg) {
+			split(seg.InFrame, "mulai")
+		}
+		if i == len(d.Segments)-1 || !joined(seg, d.Segments[i+1]) {
+			split(seg.OutFrame, "berakhir")
+		}
+	}
+	return out
+}
+
+func storyFindings(r score.DraftRank) []string {
+	var out []string
+	if r.Arc != nil {
+		for _, issue := range r.Arc.Issues {
+			text := fmt.Sprintf("Segmen %d: %s", issue.Segment, issue.Reason)
+			if issue.Other > 0 {
+				text = fmt.Sprintf("Segmen %d dan %d: %s", min(issue.Segment, issue.Other), max(issue.Segment, issue.Other), issue.Reason)
+			}
+			if issue.Visual {
+				text += " (dari deskripsi gambar)"
+			}
+			out = append(out, text)
+		}
+	}
+	if len(out) > 0 || r.Provisional {
+		return out
+	}
+	for _, aspect := range []struct{ key, label string }{{"cerita", "Cerita"}, {"potongan", "Titik potong"}} {
+		if value, ok := r.Aspects[aspect.key]; ok && value < weakStory {
+			return []string{fmt.Sprintf("%s dinilai %d/100: %s", aspect.label, value, r.Reason)}
+		}
+	}
+	return nil
+}
+
+func joinFindings(r score.DraftRank) []string {
+	weak := slices.DeleteFunc(slices.Clone(r.Joins), func(j score.DraftJoin) bool { return j.Score == nil || *j.Score >= weakJoin })
+	slices.SortStableFunc(weak, func(a, b score.DraftJoin) int { return *a.Score - *b.Score })
+	out := make([]string, len(weak))
+	for i, j := range weak {
+		out[i] = fmt.Sprintf("Gambar sambungan %d ke %d dinilai %d/100: %s", j.After, j.After+1, *j.Score, j.Reason)
+	}
+	return out
+}
+
+func listFindings(found [][]string) []string {
+	var out []string
+	for i, list := range found {
+		shown := min(len(list), maxFindings/len(found))
+		for j, text := range list[:shown] {
+			if len(found) > 1 {
+				text = fmt.Sprintf("Versi %d: %s", i+1, text)
+			}
+			if rest := len(list) - shown; rest > 0 && j == shown-1 {
+				text += fmt.Sprintf(" Ada %d temuan lain.", rest)
+			}
+			out = append(out, text)
+		}
+	}
+	return out
+}
+
+func draftBasis(drafts []store.Draft) string {
+	var out []string
+	add := func(cut store.DraftCut) { out = append(out, fmt.Sprintf("#%d r%d", cut.ClipID, cut.MediaRevision)) }
+	for _, d := range drafts {
+		for _, seg := range d.Segments {
+			add(seg.DraftCut)
+			for _, layer := range seg.Layers {
+				if layer.DraftCut != nil {
+					add(*layer.DraftCut)
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	return strings.Join(slices.Compact(out), ", ")
+}
+
+func (t *turn) reviewDrafts(tc *toolCtx, items []store.Draft, revise bool) (findings []string, note string) {
+	drafts := slices.Clone(items)
+	byID := tc.snap.byID()
+	found := make([][]string, len(drafts))
+	worth, clean := false, true
+	for i := range drafts {
+		drafts[i].ID, drafts[i].Revision = int64(i+1), 1
+		found[i] = cutSpeech(drafts[i], tc.snap.project.FPS, byID)
+		worth = worth || len(drafts[i].Segments) > 1
+		clean = clean && len(found[i]) == 0
+	}
+	if ranker := t.r.d.DraftRanker; ranker != nil && t.r.d.ScoreVersion != "" && worth {
+		budget, missing := min(reviewTimeout, t.remaining()-reviewReserve), "Tinjauan AI tidak tersedia, jadi cerita dan gambar sambungan belum diperiksa."
+		if budget < reviewMinimum {
+			ranker, budget, missing = nil, reviewMinimum, "Tinjauan AI dilewati karena waktu giliran hampir habis."
+		}
+		if t.aiDown {
+			ranker = nil
+		}
+		ctx, cancel := context.WithTimeout(t.ctx, budget)
+		defer cancel()
+		judge := score.DraftJudge{
+			Ranker: ranker, FPS: tc.snap.project.FPS, Version: t.r.d.ScoreVersion,
+			Cache: score.StoredRanks{Store: t.r.d.Store, Project: tc.pid, Log: t.r.d.Log},
+		}
+		ranks, err := judge.RankDrafts(ctx, drafts, tc.snap.clips)
+		if err != nil {
+			if t.ctx.Err() == nil && !errors.Is(err, score.ErrDraftUncached) {
+				t.r.d.Log.Warn("tinjauan draf gagal", "proyek", tc.pid, "giliran", t.run.ID, "err", err)
+			}
+			return listFindings(found), missing
+		}
+		for _, r := range ranks {
+			story := storyFindings(r)
+			found[r.ID-1] = append(story, found[r.ID-1]...)
+			clean = clean && len(story) == 0
+		}
+		if t.r.noVision.Load() || !clean && revise {
+			return listFindings(found), "Gambar sambungan belum diperiksa."
+		}
+		judge.ReviewJoins(ctx, t.r.d.Tools, drafts, tc.snap.clips, ranks, func(id int64) string { return t.r.d.Layout.Clip(tc.pid, id) })
+		for _, r := range ranks {
+			if weak := joinFindings(r); len(weak) > 0 {
+				found[r.ID-1] = slices.Concat(weak[:1], found[r.ID-1], weak[1:])
+			}
+			if slices.ContainsFunc(r.Joins, func(j score.DraftJoin) bool { return j.Score == nil }) || len(r.Joins) < r.JoinCount {
+				note = "Gambar sambungan belum diperiksa seluruhnya."
+			}
+		}
+	}
+	return listFindings(found), note
+}
+
+func revisionText(findings []string) string {
+	var list strings.Builder
+	for i, text := range findings {
+		fmt.Fprintf(&list, "%d. %s\n", i+1, text)
+	}
+	return fmt.Sprintf("%s%d masalah. %s\n%s\n", reviewLead, len(findings), heldNote, wrapData("temuan tinjauan", list.String(), 2000)) +
+		"Perbaiki segmen yang disebut dengan bahan yang ada, lalu panggil alat yang sama sekali lagi. " +
+		"Bila pengguna menetapkan susunan ini atau tidak ada bahan yang lebih baik, kirim ulang susunan yang sama supaya kartu tampil dengan catatan."
+}
+
+func wakeDrafts(ctx context.Context, tc *toolCtx) {
+	if err := tc.r.d.Store.SetDraftAI(context.WithoutCancel(ctx), tc.pid); err != nil {
+		tc.r.d.Log.Warn("gagal menandai proyek memakai Draf AI", "proyek", tc.pid, "err", err)
+	}
+	if tc.r.d.Queue != nil {
+		tc.r.d.Queue.Wake()
+	}
 }
 
 func executeAlternatives(ctx context.Context, tc *toolCtx, eff store.AgentEffect) (result, error) {
@@ -429,6 +654,7 @@ func executeAlternatives(ctx context.Context, tc *toolCtx, eff store.AgentEffect
 		}
 		return result{}, err
 	}
+	wakeDrafts(ctx, tc)
 	return result{OK: true, Refresh: true, Text: fmt.Sprintf("%d draf tersimpan. Buka Ranking draf AI untuk membandingkan hasilnya. Render belum dimulai.", len(drafts))}, nil
 }
 
@@ -453,5 +679,6 @@ func executeDraft(ctx context.Context, tc *toolCtx, eff store.AgentEffect) (resu
 	if err != nil {
 		return result{}, err
 	}
+	wakeDrafts(ctx, tc)
 	return result{OK: true, Refresh: true, Text: fmt.Sprintf("Draf “%s” (#%d) tersimpan. Buka di Draf video untuk meninjau. Render belum dimulai.", d.Name, d.ID)}, nil
 }

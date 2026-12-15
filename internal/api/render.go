@@ -52,7 +52,7 @@ type renderRun struct {
 	out   agent.RenderOutcome
 	sum   *score.Summary
 	clips []store.Clip
-	keys  map[string]bool // nil = mode semua
+	keys  map[string]bool
 }
 
 // RenderCombos menjalankan render seperti tombol Render. Penolakan yang
@@ -160,36 +160,32 @@ func (rs *RenderService) render(ctx context.Context, id int64, req agent.RenderR
 		return renderRun{}, &renderErr{http.StatusConflict, "Isi minimal dua segmen (misalnya Hook dan Body) dengan klip."}
 	}
 
-	// keys nil berarti semua kombinasi. Key yang tidak dikenal berarti
-	// daftar di UI sudah basi; key-nya tidak pernah ditulis ke pesan
-	// maupun log. ordered adalah key terpilih tanpa duplikat, sesuai urutan
-	// kiriman (urutan saran di UI); itulah urutan render.
-	var keys map[string]bool
-	var ordered []string
+	// Tanpa key tidak pernah diartikan sebagai semua kombinasi. Key yang
+	// tidak dikenal berarti daftar di UI sudah basi; key-nya tidak pernah
+	// ditulis ke pesan maupun log. ordered adalah key terpilih tanpa
+	// duplikat, sesuai urutan kiriman (urutan saran di UI); itulah urutan
+	// render.
+	if len(req.Keys) == 0 {
+		return renderRun{}, &renderErr{http.StatusBadRequest, "Pilih minimal satu kombinasi."}
+	}
+	if len(req.Keys) > maxComboKeys {
+		return renderRun{}, &renderErr{http.StatusBadRequest,
+			fmt.Sprintf("Terlalu banyak kombinasi dipilih (maksimal %d).", maxComboKeys)}
+	}
 	byKey := make(map[string]combo.Combo, len(combos))
 	for _, c := range combos {
 		byKey[c.Key()] = c
 	}
-	if req.All == (len(req.Keys) > 0) {
-		// Bukan "semua" dan tanpa key (atau keduanya diisi): tidak pernah
-		// diartikan sebagai semua kombinasi.
-		return renderRun{}, &renderErr{http.StatusBadRequest, "Pilih minimal satu kombinasi."}
-	}
-	if !req.All {
-		if len(req.Keys) > maxComboKeys {
-			return renderRun{}, &renderErr{http.StatusBadRequest,
-				fmt.Sprintf("Terlalu banyak kombinasi dipilih (maksimal %d).", maxComboKeys)}
+	keys := make(map[string]bool, len(req.Keys))
+	var ordered []string
+	for _, k := range req.Keys {
+		if _, ok := byKey[k]; !ok {
+			return renderRun{}, &renderErr{http.StatusConflict,
+				"Sebagian kombinasi yang dipilih sudah tidak berlaku karena klip berubah. Muat ulang daftar lalu pilih lagi."}
 		}
-		keys = make(map[string]bool, len(req.Keys))
-		for _, k := range req.Keys {
-			if _, ok := byKey[k]; !ok {
-				return renderRun{}, &renderErr{http.StatusConflict,
-					"Sebagian kombinasi yang dipilih sudah tidak berlaku karena klip berubah. Muat ulang daftar lalu pilih lagi."}
-			}
-			if !keys[k] {
-				keys[k] = true
-				ordered = append(ordered, k)
-			}
+		if !keys[k] {
+			keys[k] = true
+			ordered = append(ordered, k)
 		}
 	}
 
@@ -238,13 +234,6 @@ func (rs *RenderService) render(ctx context.Context, id int64, req agent.RenderR
 			return renderRun{}, err
 		}
 		out.OrderHash = orderHash(rs.ScoreVersion, rs.RankVersion, sum, pairs, ranks)
-	}
-
-	// Mode semua: urutan saran AI (sum.Order) bila ada, selain itu urutan
-	// combo.Generate. Semua klip siap dan bukan duplikat, jadi kombinasi
-	// Planned sama dengan kombinasi render.
-	if ordered == nil {
-		ordered = renderOrder(combos, sum)
 	}
 
 	// Perkiraan hitungan dengan predikat yang sama dengan UpsertOutput

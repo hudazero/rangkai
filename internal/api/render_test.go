@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -52,6 +53,28 @@ func (e *testEnv) projectCombos(t *testing.T, projectID int64, withCTA bool) []c
 		return combo.Generate(buckets[store.SegmentHook], buckets[store.SegmentBody], nil)
 	}
 	return combo.Generate(buckets[store.SegmentHook], buckets[store.SegmentBody], buckets[store.SegmentCTA])
+}
+
+func (e *testEnv) allKeys(t *testing.T, projectID int64) []string {
+	t.Helper()
+	return keysOf(e.projectCombos(t, projectID, true))
+}
+
+func keysOf(combos []combo.Combo) []string {
+	keys := make([]string, len(combos))
+	for i, c := range combos {
+		keys[i] = c.Key()
+	}
+	return keys
+}
+
+func (e *testEnv) allBody(t *testing.T, projectID int64, subtitles bool) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{"combo_keys": e.allKeys(t, projectID), "subtitles": subtitles})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 // renderMix adalah proyek uji dengan output campuran.
@@ -220,7 +243,7 @@ func TestRenderDryRunWritesNothing(t *testing.T) {
 	}
 
 	for _, subs := range []bool{false, true} {
-		all, err := e.srv.render.RenderCombos(ctx, m.pid, agent.RenderRequest{All: true, Subtitles: subs, DryRun: true})
+		all, err := e.srv.render.RenderCombos(ctx, m.pid, agent.RenderRequest{Keys: keysOf(m.combos), Subtitles: subs, DryRun: true})
 		if err != nil {
 			t.Fatalf("dry-run semua (subtitle %v): %v", subs, err)
 		}
@@ -228,7 +251,7 @@ func TestRenderDryRunWritesNothing(t *testing.T) {
 			all.Removed != 1 || all.KeptStale != 1 || all.Combos != 4 {
 			t.Errorf("dry-run semua (subtitle %v) = %+v", subs, all)
 		}
-		// Mode key: urutan dan hitungan hanya untuk key terpilih; output
+		// Sebagian: urutan dan hitungan hanya untuk key terpilih; output
 		// basi tetap dihitung (sama dengan tombol Render).
 		sub, err := e.srv.render.RenderCombos(ctx, m.pid, agent.RenderRequest{
 			Keys: []string{m.combos[3].Key(), m.combos[2].Key()}, Subtitles: subs, DryRun: true,
@@ -279,7 +302,7 @@ func TestRenderDryMatchesReal(t *testing.T) {
 			ctx := context.Background()
 			e := newEnv(t, 1<<20, tc.opts...)
 			m := e.renderMix(t)
-			req := agent.RenderRequest{All: true, Subtitles: tc.subs}
+			req := agent.RenderRequest{Keys: keysOf(m.combos), Subtitles: tc.subs}
 
 			dryReq := req
 			dryReq.DryRun = true
@@ -366,23 +389,10 @@ func TestRenderQueueOrder(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t, 1<<20)
 
-	// Mode semua: urutan renderOrder (AI mati = urutan combo.Generate).
-	pid, combos := e.readyCombos(t, 3)
-	out, err := e.srv.render.RenderCombos(ctx, pid, agent.RenderRequest{All: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if out.Total != 3 || out.Queued != 3 {
-		t.Fatalf("render semua: %+v", out)
-	}
-	if got, want := e.drainQueue(t), renderOrder(combos, nil); !slices.Equal(got, want) {
-		t.Errorf("urutan antrian mode semua %v, ingin %v", got, want)
-	}
-
-	// Mode key: urutan permintaan, key ganda diabaikan.
-	pid2, c2 := e.readyCombos(t, 3)
-	out, err = e.srv.render.RenderCombos(ctx, pid2, agent.RenderRequest{
-		Keys: []string{c2[2].Key(), c2[0].Key(), c2[2].Key(), c2[1].Key()},
+	// Urutan permintaan dipakai apa adanya, key ganda diabaikan.
+	pid, c := e.readyCombos(t, 3)
+	out, err := e.srv.render.RenderCombos(ctx, pid, agent.RenderRequest{
+		Keys: []string{c[2].Key(), c[0].Key(), c[2].Key(), c[1].Key()},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -390,8 +400,8 @@ func TestRenderQueueOrder(t *testing.T) {
 	if out.Total != 3 || out.Queued != 3 {
 		t.Fatalf("render key: %+v", out)
 	}
-	if got, want := e.drainQueue(t), []string{c2[2].Key(), c2[0].Key(), c2[1].Key()}; !slices.Equal(got, want) {
-		t.Errorf("urutan antrian mode key %v, ingin %v", got, want)
+	if got, want := e.drainQueue(t), []string{c[2].Key(), c[0].Key(), c[1].Key()}; !slices.Equal(got, want) {
+		t.Errorf("urutan antrian %v, ingin %v", got, want)
 	}
 }
 
@@ -403,6 +413,7 @@ func TestRenderConcurrentQueuePos(t *testing.T) {
 	// Asisten (RenderCombos) dan tombol Render berjalan bersamaan di proyek
 	// yang sama: tidak boleh ada output ganda atau queue_pos yang sama.
 	var wg sync.WaitGroup
+	body := e.allBody(t, pid, false)
 	for round := 0; round < 2; round++ {
 		for _, c := range combos {
 			wg.Add(1)
@@ -416,7 +427,7 @@ func TestRenderConcurrentQueuePos(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if rec := e.json(t, http.MethodPost, "/api/projects/"+itoa(pid)+"/render", ""); rec.Code != http.StatusAccepted {
+			if rec := e.json(t, http.MethodPost, "/api/projects/"+itoa(pid)+"/render", body); rec.Code != http.StatusAccepted {
 				t.Errorf("tombol Render: status %d: %s", rec.Code, rec.Body)
 			}
 		}()
@@ -456,16 +467,16 @@ func TestRenderCombosErrors(t *testing.T) {
 		req  agent.RenderRequest
 		want string
 	}{
-		{"proyek tidak ada", 99999, agent.RenderRequest{All: true}, "Proyek tidak ditemukan."},
-		{"STT mati", pid, agent.RenderRequest{All: true, Subtitles: true},
+		{"proyek tidak ada", 99999, agent.RenderRequest{Keys: keysOf(combos)}, "Proyek tidak ditemukan."},
+		{"STT mati", pid, agent.RenderRequest{Keys: keysOf(combos), Subtitles: true},
 			"Subtitle otomatis butuh transkrip: isi RANGKAI_STT_MODEL di .env, lalu jalankan ulang server."},
 		{"tanpa pilihan", pid, agent.RenderRequest{}, "Pilih minimal satu kombinasi."},
-		{"semua dan key", pid, agent.RenderRequest{All: true, Keys: []string{combos[0].Key()}}, "Pilih minimal satu kombinasi."},
+		{"pilihan kosong", pid, agent.RenderRequest{Keys: []string{}}, "Pilih minimal satu kombinasi."},
 		{"key basi", pid, agent.RenderRequest{Keys: []string{combos[0].Key(), "tidak-ada"}},
 			"Sebagian kombinasi yang dipilih sudah tidak berlaku karena klip berubah. Muat ulang daftar lalu pilih lagi."},
 		{"terlalu banyak key", pid, agent.RenderRequest{Keys: make([]string, maxComboKeys+1)},
 			fmt.Sprintf("Terlalu banyak kombinasi dipilih (maksimal %d).", maxComboKeys)},
-		{"proyek kosong", empty.ID, agent.RenderRequest{All: true}, "Isi minimal dua segmen (misalnya Hook dan Body) dengan klip."},
+		{"proyek kosong", empty.ID, agent.RenderRequest{Keys: keysOf(combos)}, "Isi minimal dua segmen (misalnya Hook dan Body) dengan klip."},
 	}
 	for _, tc := range cases {
 		for _, dry := range []bool{false, true} {
@@ -559,13 +570,14 @@ func TestRenderDryRunMatchesReal(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t, 1<<20, withRanking)
 	pid, _ := e.setupFailedScore(t)
-	dry, err := e.srv.render.RenderCombos(ctx, pid, agent.RenderRequest{All: true, DryRun: true})
+	keys := e.allKeys(t, pid)
+	dry, err := e.srv.render.RenderCombos(ctx, pid, agent.RenderRequest{Keys: keys, DryRun: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	refuse := errors.New("ditolak pemeriksa")
-	_, err = e.srv.render.RenderCombos(ctx, pid, agent.RenderRequest{All: true,
+	_, err = e.srv.render.RenderCombos(ctx, pid, agent.RenderRequest{Keys: keys,
 		Check: func(agent.RenderOutcome) error { return refuse }})
 	if !errors.Is(err, refuse) {
 		t.Fatalf("galat Check harus dikembalikan apa adanya, dapat %v", err)
@@ -581,7 +593,7 @@ func TestRenderDryRunMatchesReal(t *testing.T) {
 	}
 
 	var seen *agent.RenderOutcome
-	got, err := e.srv.render.RenderCombos(ctx, pid, agent.RenderRequest{All: true,
+	got, err := e.srv.render.RenderCombos(ctx, pid, agent.RenderRequest{Keys: keys,
 		Check: func(pre agent.RenderOutcome) error { seen = &pre; return nil }})
 	if err != nil {
 		t.Fatal(err)
@@ -592,7 +604,7 @@ func TestRenderDryRunMatchesReal(t *testing.T) {
 	if got != dry {
 		t.Errorf("render sungguhan %+v berbeda dari dry-run %+v", got, dry)
 	}
-	again, err := e.srv.render.RenderCombos(ctx, pid, agent.RenderRequest{All: true, DryRun: true})
+	again, err := e.srv.render.RenderCombos(ctx, pid, agent.RenderRequest{Keys: keys, DryRun: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -615,7 +627,7 @@ func TestRenderOrderHashChanges(t *testing.T) {
 	})
 	hash := func() string {
 		t.Helper()
-		out, err := e.srv.render.RenderCombos(ctx, p.ID, agent.RenderRequest{All: true, DryRun: true})
+		out, err := e.srv.render.RenderCombos(ctx, p.ID, agent.RenderRequest{Keys: e.allKeys(t, p.ID), DryRun: true})
 		if err != nil {
 			t.Fatal(err)
 		}

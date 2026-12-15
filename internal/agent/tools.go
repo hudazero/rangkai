@@ -59,6 +59,8 @@ type proposal struct {
 	// NoCard: tidak ada yang perlu diusulkan; Text dikirim ke model (ok=1).
 	NoCard bool
 	Text   string
+	Alike  []string
+	Drafts []store.Draft
 }
 
 // argError adalah kesalahan argumen yang pesannya boleh dibaca model.

@@ -17,6 +17,7 @@ import (
 
 	"rangkai/internal/ai"
 	"rangkai/internal/media"
+	"rangkai/internal/score"
 	"rangkai/internal/storage"
 	"rangkai/internal/store"
 )
@@ -51,12 +52,8 @@ type Renderer interface {
 
 // RenderRequest adalah permintaan render dari agen.
 type RenderRequest struct {
-	// All = semua kombinasi; Keys wajib kosong. Urutan antrian dihitung di
-	// dalam RenderCombos sesudah SetArranged dan sum dibangun, dengan
-	// renderOrder(combos, sum) yang sama dengan tombol Render.
-	All bool
-	// Keys = daftar eksplisit (wajib tidak kosong bila !All); urutan
-	// permintaan dipertahankan sebagai urutan antrian.
+	// Keys = daftar eksplisit (wajib tidak kosong); urutan permintaan
+	// dipertahankan sebagai urutan antrian.
 	Keys      []string
 	Subtitles bool
 	DryRun    bool // hanya pemeriksaan + hitungan, tanpa menulis apa pun
@@ -85,6 +82,10 @@ type RenderError struct{ Msg string }
 
 func (e *RenderError) Error() string { return e.Msg }
 
+type ClipLooks interface {
+	Looks(ctx context.Context, projectID int64, clips []store.Clip) [][2]int64
+}
+
 // Deps adalah kebutuhan Runner.
 type Deps struct {
 	Store        *store.Store
@@ -94,6 +95,9 @@ type Deps struct {
 	Layout       storage.Layout
 	Queue        Queue
 	Renderer     Renderer
+	Looks        ClipLooks
+	DraftRanker  score.DraftRanker
+	Tools        media.Tools
 	ScoreVersion string // "" = penilaian AI mati
 	RankVersion  string
 	STTEnabled   bool

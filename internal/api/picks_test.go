@@ -26,7 +26,7 @@ func (e *testEnv) setupOutputs(t *testing.T, name string) (store.Project, []stor
 		[2]string{"h1.mp4", name + " hook satu"}, [2]string{"h2.mp4", name + " hook dua"}), http.StatusCreated)
 	wantStatus(t, e.upload(t, p.ID, "body", [2]string{"b1.mp4", name + " body"}), http.StatusCreated)
 	e.markReady(t)
-	wantStatus(t, e.json(t, http.MethodPost, "/api/projects/"+itoa(p.ID)+"/render", ""), http.StatusAccepted)
+	wantStatus(t, e.json(t, http.MethodPost, "/api/projects/"+itoa(p.ID)+"/render", e.allBody(t, p.ID, false)), http.StatusAccepted)
 	outputs, err := e.st.ListOutputs(context.Background(), p.ID)
 	if err != nil {
 		t.Fatal(err)

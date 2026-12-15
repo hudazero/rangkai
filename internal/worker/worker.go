@@ -110,6 +110,13 @@ type Worker struct {
 	paused   string // alasan antrian dijeda; kosong bila berjalan
 	scoreMsg string // alasan penilaian AI dijeda terakhir
 
+	visionSkip    map[int64]int64
+	visionFails   map[int64]visionFail
+	visionRejects int
+	visionOff     bool
+	visionRetry   time.Time
+	visionLimited bool
+
 	// Field di bawah ini hanya disentuh goroutine penilaian. tempFails
 	// mencatat kegagalan sementara berturut-turut per input_key (AI terlalu
 	// lama menjawab atau error server); hanya di memori, jadi hilang saat
@@ -120,9 +127,7 @@ type Worker struct {
 	rankJobs     []score.RankJob
 	describer    clipDescriber
 	visionJobs   []visionJob
-	visionSkip   map[int64]int64
-	visionOff    bool
-	visionRetry  time.Time
+	edgeRejects  int
 	rankChanged  bool
 	scoreJobs    []score.Job
 	scoreScanAt  time.Time
@@ -160,19 +165,20 @@ type clipLock struct {
 func New(st *store.Store, tools media.Tools, layout storage.Layout, log *slog.Logger, o Options) *Worker {
 	o.Workers = max(1, o.Workers)
 	w := &Worker{
-		store:      st,
-		tools:      tools,
-		layout:     layout,
-		log:        log,
-		opts:       o,
-		wake:       make(chan struct{}, o.Workers),
-		sttWake:    make(chan struct{}, 1),
-		scoreWake:  make(chan struct{}, 1),
-		tempFails:  map[string]pairFail{},
-		visionSkip: map[int64]int64{},
-		clipLocks:  map[int64]*clipLock{},
-		visualBusy: map[int64]bool{},
-		visualSkip: map[int64]bool{},
+		store:       st,
+		tools:       tools,
+		layout:      layout,
+		log:         log,
+		opts:        o,
+		wake:        make(chan struct{}, o.Workers),
+		sttWake:     make(chan struct{}, 1),
+		scoreWake:   make(chan struct{}, 1),
+		tempFails:   map[string]pairFail{},
+		visionSkip:  map[int64]int64{},
+		visionFails: map[int64]visionFail{},
+		clipLocks:   map[int64]*clipLock{},
+		visualBusy:  map[int64]bool{},
+		visualSkip:  map[int64]bool{},
 	}
 	if o.Scorer != nil {
 		w.describer, _ = o.Scorer.(clipDescriber)
@@ -1047,7 +1053,7 @@ func (w *Worker) subtitledClip(ctx context.Context, p store.Project, c store.Cli
 		return "", fmt.Errorf("klip %s belum punya transkrip (status %s); pastikan RANGKAI_STT_MODEL diisi", c.Label, c.TranscriptStatus)
 	}
 
-	chunks := subtitle.Chunk(c.TranscriptSegments, subtitle.MaxChunkChars, c.DurationSec)
+	chunks := c.Captions()
 	if len(chunks) == 0 {
 		return plain, nil
 	}
