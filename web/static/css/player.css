@@ -1,0 +1,142 @@
+.pv {
+  display: grid;
+  gap: .5rem;
+  padding: .75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.pv:focus { outline: none; }
+.pv:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.pv-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .75rem; }
+.pv-seq { font-variant-numeric: tabular-nums; color: var(--muted); }
+.pv-seq strong { color: var(--text); }
+.pv-head .button { margin-left: auto; }
+.pv-stage { position: relative; justify-self: center; width: 100%; }
+.pv-stage .tl-stage { cursor: pointer; }
+.pv-status {
+  position: absolute;
+  inset: auto auto .5rem 50%;
+  z-index: 5;
+  width: max-content;
+  max-width: calc(100% - 1rem);
+  transform: translateX(-50%);
+  margin: 0;
+  padding: .3rem .6rem;
+  border-radius: 6px;
+  background: rgb(0 0 0 / .65);
+  color: #fff;
+  font-size: .85rem;
+}
+.pv-status:is([data-kind=""], :not([data-kind])) { display: none; }
+.pv-status[data-kind="empty"] { position: static; transform: none; margin-inline: auto; }
+.pv-status[data-kind="error"] { color: var(--on-danger); background: var(--danger); }
+.pv-status[data-kind="loading"] { animation: pv-muncul .01s .25s backwards; }
+@keyframes pv-muncul { from { visibility: hidden; } }
+
+/* Timeline: blok segmen selebar durasinya, titik sambungan, playhead. */
+.pv-timeline { position: relative; padding-top: .55rem; touch-action: none; cursor: pointer; user-select: none; }
+.pv-blocks { display: flex; height: 46px; }
+.pv-block {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+  background-size: 200% 200%;
+  background-position: 0 0;
+  opacity: .7;
+}
+.pv-block.active { opacity: 1; border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.pv-block-label {
+  position: absolute;
+  left: 3px;
+  bottom: 3px;
+  max-width: calc(100% - 6px);
+  overflow: hidden;
+  padding: 0 .3rem;
+  border-radius: 3px;
+  background: rgb(0 0 0 / .6);
+  color: #fff;
+  font-size: .72rem;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.pv-block.plain .pv-block-label { background: none; color: var(--text); }
+.pv-block-dur { font-weight: 400; font-variant-numeric: tabular-nums; }
+.pv-marks { position: absolute; inset: 0; pointer-events: none; }
+.pv-cut { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1px dashed var(--muted); }
+.pv-cut.active { border-left: 2px solid var(--text); }
+.pv-dot {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  border: 2px solid var(--surface);
+  background: var(--muted);
+  pointer-events: auto;
+  cursor: pointer;
+}
+.pv-dot.cut-kuat { background: var(--ok); }
+.pv-dot.cut-cukup { background: var(--muted); }
+.pv-dot.cut-lemah { background: var(--danger); }
+.pv-dot.cut-tak, .pv-dot.cut-none { background: var(--surface); border-color: var(--muted); }
+.pv-playhead {
+  position: absolute;
+  top: .3rem;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--accent);
+  pointer-events: none;
+}
+.pv-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.pv-play { min-width: 4.5em; }
+.pv-time { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--muted); font-size: .85rem; }
+.pv-cutinfo { margin: 0; overflow-wrap: anywhere; }
+.pv-marker {
+  position: absolute;
+  z-index: 5;
+  width: 1.2rem;
+  height: 1.2rem;
+  border: 2px solid white;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--accent), 0 0 6px #000;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+}
+.pv-review { min-width: 0; overflow-wrap: anywhere; }
+.pv-review summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.pv-review .check { margin-top: .5rem; }
+.pv-reviews section { display: grid; gap: .35rem; padding: .55rem 0; border-bottom: 1px solid var(--border); }
+.pv-review-row { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem .65rem; }
+.pv-subs { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .75rem; }
+.pv-nav { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .4rem; }
+.pv .check { display: flex; align-items: center; gap: .4rem; }
+
+/* "Periksa sambungan": persegi berlatar, beda bentuk dari badge "Cek dulu". */
+.tag-check {
+  font-size: .72rem;
+  font-weight: 600;
+  padding: 0 .35rem;
+  border-radius: 4px;
+  border: 1px solid var(--warn);
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  white-space: nowrap;
+}
+.tag-stale {
+  font-size: .7rem;
+  font-weight: 600;
+  padding: 0 .35rem;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+  vertical-align: middle;
+}

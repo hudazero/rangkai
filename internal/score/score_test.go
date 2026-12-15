@@ -718,7 +718,7 @@ func (f *fakeJudge) RankDrafts(_ context.Context, input string) ([]ai.DraftGrade
 	grades := make([]ai.DraftGrade, len(stories))
 	for i, s := range stories {
 		grades[i] = ai.DraftGrade{Index: s.Index, Reason: "Pesan utuh.", Aspects: map[string]*int{}}
-		for k := range draftWeights {
+		for k := range DraftGoals[DefaultGoal] {
 			n := 70
 			if k == "cerita" && f.story != 0 {
 				n = f.story
@@ -884,7 +884,7 @@ func TestDraftArc(t *testing.T) {
 
 	r = rank(t, 95, &ai.StoryArc{Issues: []ai.StoryIssue{price}}, full...)
 	capped := *r.Score
-	if capped > brokenArcScore || r.Aspects["cerita"] != 0 {
+	if capped > brokenArcScore || r.Aspects["cerita"] != 0 || len(r.Conflicts) != 1 || r.Conflicts[0].SegmentA != 1 || r.Conflicts[0].SegmentB != 2 || r.Confidence == "tinggi" && len(r.Warnings) > 0 {
 		t.Errorf("fakta bertentangan = %d, %+v", capped, r.Aspects)
 	}
 	good := 100
@@ -895,7 +895,7 @@ func TestDraftArc(t *testing.T) {
 	}
 
 	r = rank(t, 95, &ai.StoryArc{Issues: []ai.StoryIssue{issue("produk_beda", 1, "botol serum merah", 2, "panci anti lengket")}}, clips[3], clips[4])
-	if !slices.Equal(codesOf(r), []string{"produk_beda"}) || !r.Arc.Issues[0].Visual || r.Aspects["cerita"] != 100-visualArcWeight || r.Arc.broken {
+	if !slices.Equal(codesOf(r), []string{"produk_beda"}) || !r.Arc.Issues[0].Visual || r.Aspects["cerita"] != 100-visualArcWeight || len(r.Conflicts) > 0 {
 		t.Errorf("bukti gambar = %+v, %+v", r, r.Arc)
 	}
 	for _, code := range []string{"produk_beda", "fakta_bertentangan", "pengulangan", "janji_tak_terjawab", "penutup_dini", "rujukan_hilang", "pembuka_ganda", "cta_lepas"} {

@@ -65,6 +65,7 @@ type DraftJudge struct {
 	Cache   DraftCache
 	FPS     int
 	Version string
+	Goal    string
 }
 
 func draftKey(version string, input any) (string, error) {
@@ -89,6 +90,13 @@ type DraftRank struct {
 	Warnings      []string       `json:"warnings,omitempty"`
 	Arc           *DraftArc      `json:"arc,omitempty"`
 
+	Scores     map[string]int  `json:"scores,omitempty"`
+	Confidence string          `json:"confidence,omitempty"`
+	Conflicts  []DraftConflict `json:"conflicts,omitempty"`
+	Parts      []DraftPart     `json:"parts"`
+	Duration   float64         `json:"duration_sec"`
+
+	goal       string
 	local      int
 	coverage   float64
 	applicable map[string]bool
@@ -110,7 +118,6 @@ type DraftArc struct {
 	Issues  []ArcIssue `json:"issues,omitempty"`
 
 	penalty int
-	broken  bool
 }
 
 type timedText struct {
@@ -278,11 +285,9 @@ func (v ClipVision) outline() string {
 	return strings.Join(parts, " · ")
 }
 
-var draftWeights = map[string]int{"hook": 20, "cerita": 20, "visual": 15, "retensi": 15, "pesan": 10, "sinkron": 10, "cta": 5, "potongan": 5}
-
 func (r *DraftRank) grade(g ai.DraftGrade, scenes []draftScene) error {
 	r.Reason = rankReason(g.Reason)
-	if r.Reason == "" || len(g.Aspects) != len(draftWeights) || g.Review < 0 || g.Review > len(scenes) {
+	if r.Reason == "" || len(g.Aspects) != len(DraftGoals[DefaultGoal]) || g.Review < 0 || g.Review > len(scenes) {
 		return ai.ErrBadAnswer
 	}
 	if g.Review != 0 {
@@ -311,7 +316,7 @@ func (r *DraftRank) grade(g ai.DraftGrade, scenes []draftScene) error {
 		"hook":     !scenes[0].hasEvidence(),
 	}
 	for k, v := range g.Aspects {
-		_, ok := draftWeights[k]
+		_, ok := DraftGoals[DefaultGoal][k]
 		if !ok || v != nil && (*v < 0 || *v > 100) {
 			return ai.ErrBadAnswer
 		}
@@ -321,6 +326,7 @@ func (r *DraftRank) grade(g ai.DraftGrade, scenes []draftScene) error {
 		r.Aspects[k] = *v
 	}
 	r.Arc = checkArc(g.Arc, scenes)
+	r.Conflicts = r.Arc.conflicts()
 	if r.Arc == nil {
 		r.Warnings = append(r.Warnings, "Alur cerita belum dinilai")
 	} else if len(r.Arc.Issues) > 0 {
@@ -454,7 +460,6 @@ func checkArc(raw *ai.StoryArc, scenes []draftScene) *DraftArc {
 			weight = min(weight, visualArcWeight)
 		}
 		arc.penalty = min(arc.penalty+weight, 100)
-		arc.broken = arc.broken || def.heavy && !is.Visual
 		is.Reason = def.describe(is.Issue)
 		used[code] = true
 		arc.Issues = append(arc.Issues, is)
@@ -471,29 +476,57 @@ func checkArc(raw *ai.StoryArc, scenes []draftScene) *DraftArc {
 	return arc
 }
 
+func (a *DraftArc) conflicts() []DraftConflict {
+	if a == nil {
+		return nil
+	}
+	var out []DraftConflict
+	for _, is := range a.Issues {
+		if def := codes[is.Code]; def.heavy && !is.Visual {
+			out = append(out, DraftConflict{Title: def.title, SegmentA: is.Segment, QuoteA: is.QuoteA, SegmentB: is.Other, QuoteB: is.QuoteB})
+		}
+	}
+	return out
+}
+
 func (r *DraftRank) calculateScore() {
-	sum, weight, total := 0, 0, 0
-	for k, w := range draftWeights {
-		v, graded := r.Aspects[k]
-		if graded {
-			sum += v * w
-			weight += w
+	graded, possible := 0, 0
+	for k, w := range DraftGoals[DefaultGoal] {
+		_, ok := r.Aspects[k]
+		if ok {
+			graded += w
 		}
-		if graded || r.applicable[k] {
-			total += w
+		if ok || r.applicable[k] {
+			possible += w
 		}
 	}
-	r.Evidence = int(math.Round(100 * r.coverage * float64(weight) / float64(total)))
-	r.Provisional = weight == 0 || r.Evidence < minDraftEvidence
-	base := float64(sum+(total-weight)*r.local) / float64(total)
-	if !r.Provisional {
-		base = float64(sum) / float64(weight)
+	r.Evidence = int(math.Round(100 * r.coverage * float64(graded) / float64(possible)))
+	r.Provisional = graded == 0 || r.Evidence < minDraftEvidence
+	r.Scores = make(map[string]int, len(DraftGoals))
+	for goal, weights := range DraftGoals {
+		sum, weight, total := 0, 0, 0
+		for k, w := range weights {
+			v, ok := r.Aspects[k]
+			if ok {
+				sum += v * w
+				weight += w
+			}
+			if ok || r.applicable[k] {
+				total += w
+			}
+		}
+		base := float64(sum+(total-weight)*r.local) / float64(total)
+		if !r.Provisional {
+			base = float64(sum) / float64(weight)
+		}
+		if len(r.Conflicts) > 0 {
+			base = min(base, brokenArcScore)
+		}
+		r.Scores[goal] = int(math.Round(base * (40 + 0.6*float64(r.Evidence)) / 100))
 	}
-	if r.Arc != nil && r.Arc.broken {
-		base = min(base, brokenArcScore)
-	}
-	n := int(math.Round(base * (40 + 0.6*float64(r.Evidence)) / 100))
+	n := r.Scores[cmp.Or(r.goal, DefaultGoal)]
 	r.Score = &n
+	r.updateConfidence()
 }
 
 func (s draftScene) hasEvidence() bool {
@@ -502,6 +535,9 @@ func (s draftScene) hasEvidence() bool {
 
 func sortDraftRanks(ranks []DraftRank) {
 	slices.SortStableFunc(ranks, func(a, b DraftRank) int {
+		if n := cmp.Compare(min(len(a.Conflicts), 1), min(len(b.Conflicts), 1)); n != 0 {
+			return n
+		}
 		if a.Provisional != b.Provisional {
 			if a.Provisional {
 				return 1
@@ -615,6 +651,8 @@ func (j DraftJudge) RankDrafts(ctx context.Context, drafts []store.Draft, clips 
 		}
 		r := &results[i]
 		r.DraftRef = store.DraftRef{ID: d.ID, Revision: d.Revision}
+		r.goal = j.Goal
+		r.Parts, r.Duration = draftParts(d, fps)
 		r.local = localDraftScore(d, byID, visual, fps)
 		r.applicable = map[string]bool{"hook": true, "cerita": true, "visual": true, "retensi": true, "pesan": true, "potongan": len(d.Segments) > 1}
 		story := draftStory{Index: len(stories) + 1}
@@ -640,13 +678,13 @@ func (j DraftJudge) RankDrafts(ctx context.Context, drafts []store.Draft, clips 
 		r.coverage /= seconds
 		r.calculateScore()
 		if missingSpeech {
-			r.Warnings = append(r.Warnings, "Transkrip belum lengkap")
+			r.Warn("Transkrip belum lengkap")
 		}
 		if missingVisual {
-			r.Warnings = append(r.Warnings, "Sampel visual belum lengkap")
+			r.Warn("Sampel visual belum lengkap")
 		}
 		if partial {
-			r.Warnings = append(r.Warnings, "Batas potong melintasi transkrip")
+			r.Warn("Batas potong melintasi transkrip")
 		}
 		if !hasData {
 			r.Reason = "Belum ada ucapan utuh, teks, atau gambar dalam rentang ini. Skor sementara dihitung dari susunan klip."

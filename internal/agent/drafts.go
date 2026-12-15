@@ -616,7 +616,7 @@ func (t *turn) reviewDrafts(tc *toolCtx, items []store.Draft, revise bool) (find
 			if weak := joinFindings(r); len(weak) > 0 {
 				found[r.ID-1] = slices.Concat(weak[:1], found[r.ID-1], weak[1:])
 			}
-			if slices.ContainsFunc(r.Joins, func(j score.DraftJoin) bool { return j.Score == nil }) || len(r.Joins) < r.JoinCount {
+			if slices.ContainsFunc(r.Joins, func(j score.DraftJoin) bool { return j.Score == nil }) || len(r.Joins) < r.JoinCount || len(r.Conflicts) > 0 {
 				note = "Gambar sambungan belum diperiksa seluruhnya."
 			}
 		}
