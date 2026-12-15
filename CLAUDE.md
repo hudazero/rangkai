@@ -14,9 +14,9 @@ Pengguna meninjau kombinasi dan memilih video yang akan dirender.
 3. Telusuri input, validasi, pemrosesan, penyimpanan, dan hasil sampai ke pemakai
    fitur. Periksa juga jalur kegagalan, pembatalan, dan pekerjaan di latar belakang.
 4. Utamakan kode aktual jika berbeda dengan catatan atau dokumentasi.
-   [Virtual Timeline](docs/virtual-timeline.md) dan [roadmap AI](docs/ranking.md)
-   adalah rencana pengembangan. Periksa implementasi sebelum menganggap fitur
-   draf, bobot, atau tahap Top 20 dan Top 5 sudah berlaku.
+   Draf, skor berbobot, dan ranking di [Virtual Timeline](docs/virtual-timeline.md)
+   dan [ranking AI](docs/ranking.md) sudah berjalan. Proxy, WebCodecs, dan Canvas
+   masih rencana. Jika angka atau batas di dokumen berbeda, ikuti kode.
 
 ## Peta kode
 
@@ -24,33 +24,37 @@ Pengguna meninjau kombinasi dan memilih video yang akan dirender.
 | --- | --- | --- |
 | Startup | `cmd/server/main.go`, `internal/config` | Konfigurasi `RANGKAI_*`, FFmpeg, FFprobe, pemulihan antrean, dan dependensi layanan |
 | HTTP | `internal/api/server.go`, `internal/api/projects.go` | Rute, validasi, respons, dan status proyek |
-| UI | `web/static/app.js`, `web/static/style.css`, `web/web.go` | JavaScript tanpa framework, DOM, polling, dan aset yang disematkan ke binary Go |
+| UI | `web/static/js/main.js`, `web/static/js/pages`, `web/static/css`, `web/web.go` | Modul JavaScript tanpa framework, DOM, polling, dan aset yang disematkan ke binary Go |
 | Data | `internal/store`, `internal/storage` | SQLite melalui `database/sql`, transaksi, migrasi, dan lokasi file proyek |
 | Pemrosesan | `internal/worker`, `internal/media`, `internal/subtitle` | Antrean, normalisasi, analisis media, subtitle, preview, dan render |
 | Kombinasi | `internal/combo`, `internal/score` | Pembentukan kombinasi, validasi bukti, skor, dan urutan rekomendasi |
+| Draf | `internal/api/drafts.go`, `internal/store/drafts.go`, `internal/timeline`, `internal/media/timeline.go`, `internal/score/drafts.go`, `internal/agent/drafts.go`, `web/static/js/pages/project/drafts` | Segmen dan revisi draf, efek, pemutar, titik potong, ranking, dan ekspor |
 | AI | `internal/ai`, `internal/agent` | Klien model, transkripsi, analisis visual, percakapan, dan persetujuan aksi |
 
 ## Preview, pilihan, dan render
 
-Untuk fitur draf baru, ikuti urutan Virtual Timeline → preview langsung →
-edit per draf → penyusunan oleh AI → ranking → ekspor pilihan. Simpan potongan
-per draf tanpa memanggil `SetClipEdit`. Preview draf dan ekspor harus memakai
-revisi yang sama. Pertahankan aturan berikut untuk kombinasi klasik.
+Untuk draf, simpan potongan per draf tanpa memanggil `SetClipEdit`. Preview draf
+dan ekspor harus memakai revisi yang sama. Konflik produk atau fakta diturunkan
+dari temuan alur cerita (`DraftArc`), jadi jangan menambah sumber konflik lain.
+Pertahankan aturan berikut untuk kombinasi klasik.
 
 - Gunakan `score.Combos(clips, score.Planned)` untuk saran. Minimal dua bagian
   harus terisi. Klip gagal dan duplikat dikecualikan. Pemeriksaan apakah output
   lama masih berlaku memakai `score.Combos(clips, nil)`. Pertahankan perbedaan ini.
 - **Susun kombinasi** dan **Preview** tidak boleh mengantrekan render final
-  atau mencentang video otomatis. Preview memakai FFmpeg dengan `-c copy`
-  dan subtitle WebVTT terpisah. Lihat `internal/api/preview.go` dan `internal/media/preview.go`.
-- Di `web/static/app.js`, pertahankan posisi pemutar saat polling. Gunakan kunci
-  kombinasi dan `segSig` untuk membatalkan pilihan saat segmen berubah.
+  atau mencentang video otomatis. Preview tidak memakai FFmpeg: browser memutar
+  klip hasil normalisasi berurutan lewat `GET /api/projects/{id}/clips/{clip}/media`
+  (`handleDraftMedia` di `internal/api/drafts.go`), dan subtitle diambil dari `captions`.
+- Di `web/static/js/pages/project/player.js` dan `playback.js`, pertahankan posisi
+  pemutar saat polling. Gunakan kunci kombinasi dan `segSig` di `combos.js` untuk
+  membatalkan pilihan saat segmen berubah.
 - **Render pilihan** harus mengirim `combo_keys` berisi kunci yang dipilih.
-  Di API, field yang hilang atau bernilai `null` berarti **render semua**.
-  Array kosong ditolak. Jangan kirim permintaan jika tidak ada pilihan.
-- Tombol render dan Asisten memakai `RenderService.RenderCombos` di
-  `internal/api/render.go`. Pertahankan validasi, penguncian per proyek, dan
-  pemeriksaan ulang sebelum menulis antrean.
+  Di API, field yang hilang, bernilai `null`, atau berupa array kosong ditolak
+  dengan `400`. Jangan kirim permintaan jika tidak ada pilihan.
+- Tombol render (`handleRender`) dan Asisten (lewat `RenderService.RenderCombos`)
+  berbagi fungsi inti `RenderService.render` di `internal/api/render.go`.
+  Pertahankan validasi, penguncian per proyek, dan pemeriksaan ulang sebelum
+  menulis antrean di fungsi itu.
 - **Coba potongan** hanya memutar rentang waktu. Setelah pengguna menyetujui
   edit, `SetClipEdit` mengubah klip bersama dan dapat mengantrekan ulang output
   yang memakainya. Tampilkan dampak pada transkrip dan video lama sebelum persetujuan.
@@ -97,8 +101,10 @@ revisi yang sama. Pertahankan aturan berikut untuk kombinasi klasik.
 - Pilih pemeriksaan ringan sesuai perubahan. Untuk urutan kombinasi gunakan
   `go test ./internal/score -run '^TestSortCombos$'`. Untuk pilihan render gunakan
   `go test ./internal/api -run '^TestRenderSubset$'`. Untuk UI gunakan
-  `node --check web/static/app.js`. Periksa perubahan dengan `git diff --check`
-  dan tinjau juga file baru yang belum dilacak.
+  `node --input-type=module --check < web/static/js/<modul>.js` di Git Bash pada
+  setiap modul yang diubah. `node --check` biasa tidak menangkap galat sintaks pada
+  modul ES berekstensi `.js`. Periksa perubahan dengan `git diff --check` dan
+  tinjau juga file baru yang belum dilacak.
 - Tanpa permintaan eksplisit, jangan menjalankan build, seluruh rangkaian tes,
   analisis berat, server pengembangan atau preview, mode watch, maupun proses persisten.
 - [Evaluasi AI](docs/eval.md) dengan tag `eval` dapat memanggil model sungguhan

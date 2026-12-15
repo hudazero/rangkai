@@ -1,9 +1,15 @@
 # Rangkai
 
-Aplikasi untuk merangkai klip **Hook + Body + CTA** menjadi semua kombinasi video
-(misalnya 3 × 3 × 3 = 27 video), lengkap dengan subtitle otomatis dari
-transkrip Whisper. AI menilai apakah ucapan antar klip di setiap video
-nyambung, lalu kamu sendiri yang memilih video mana yang disimpan.
+Aplikasi untuk merangkai klip **Hook + Body + CTA** menjadi video iklan, lengkap
+dengan subtitle otomatis dari transkrip Whisper. Ada dua cara menyusunnya:
+
+- **Kombinasi**: satu klip per bagian, misalnya 3 × 3 × 3 = 27 video. AI menilai
+  apakah sambungan antar klipnya nyambung.
+- **Draf**: susunan bebas dengan potongan, efek kamera, transisi, B-roll, dan teks
+  layar sendiri, dibuat manual atau oleh Asisten AI. AI menilai draf secara utuh.
+
+Keduanya bisa diputar sebelum dirender, dan kamu sendiri yang memilih video mana
+yang dirender dan disimpan.
 
 Backend ditulis dalam Go dan menjadi satu binary: API, worker, dan UI web
 (di-embed). Semua pemrosesan video dikerjakan oleh FFmpeg; Go hanya mengatur
@@ -32,27 +38,31 @@ Alur pemakaian:
 2. Upload klip ke kolom Hook, Body, dan CTA. Setiap klip langsung dinormalisasi
    sekali di latar belakang.
 3. Setelah semua klip "Siap", klik **Susun kombinasi** di panel
-   **Kombinasi**. Sebelum itu panel hanya menampilkan jumlah kombinasi yang
+   **Kombinasi klasik**. Sebelum itu panel hanya menampilkan jumlah kombinasi yang
    bisa dibuat, dan AI belum menilai apa pun. Setelah disusun, bila penilaian
    AI aktif, AI menilai sambungan dan mengurutkan lanjutan satu per satu
    (kemajuannya tampil di panel), dan daftar kombinasi teratas diurutkan dari
    yang paling nyambung.
-4. Klik **Putar** pada kombinasi untuk menonton pratinjaunya tanpa render:
-   klip disambung apa adanya (tanpa encode, sama dengan hasil akhir kecuali
-   subtitle), bisa digeser, dan titik sambungannya ditandai beserta nilai AI.
-   **Putar sambungan** memutar 2 detik sebelum sampai 2 detik sesudah
-   sambungan. Transkrip tampil sebagai subtitle pratinjau bila ada.
-5. Centang kombinasi yang diinginkan lalu klik **Render yang dicentang**
-   (atau **Render semua**). Video dirender satu per satu sesuai urutan yang
-   dicentang, dan panel menampilkan berapa yang masih antre serta yang akan
-   dirender berikutnya.
+4. Klik **Pratinjau** pada kombinasi untuk menontonnya tanpa render.
+   Browser memutar klip yang sudah dinormalisasi secara berurutan, jadi
+   tampil tanpa menunggu file gabungan. Posisinya bisa digeser, dan titik
+   sambungannya ditandai beserta nilai AI. **Putar sambungan** memutar 2 detik
+   sebelum sampai 2 detik sesudah sambungan. Transkrip tampil sebagai subtitle
+   pratinjau bila ada.
+5. Bila susunannya perlu diubah, klik **Buat draf** pada kombinasi atau
+   **Draf baru** di panel **Draf video**. Lihat [Draf video](#draf-video).
+6. Centang kombinasi yang diinginkan lalu klik **Render pilihan**. Minimal satu
+   kombinasi harus dipilih. Video dirender satu per satu sesuai urutan saran di
+   daftar, bukan urutan kamu mencentangnya. Panel menampilkan berapa yang masih
+   antre serta yang akan dirender berikutnya.
 
-   Bila ada klip yang ditandai **Mirip H1** (rekaman yang sama diupload dua
-   kali), hapus salah satunya atau klik **Bukan duplikat** dulu.
-6. Tonton hasilnya di browser. Bila penilaian AI aktif, setiap video diberi
+   Bila ada klip yang ditandai **Mirip H1** beserta tombol **Bukan duplikat**
+   (rekaman yang sama diupload dua kali), hapus salah satunya atau klik tombol
+   itu dulu.
+7. Tonton hasilnya di browser. Bila penilaian AI aktif, setiap video diberi
    label **Cocok**, **Cek dulu**, atau **Tidak cocok** beserta alasannya, dan
    yang paling cocok tampil paling atas.
-7. Klik **Simpan** atau **Buang** per video (atau **Simpan semua yang cocok**),
+8. Klik **Simpan** atau **Buang** per video (atau **Simpan semua yang cocok**),
    lalu unduh satu per satu, **Unduh pilihan (ZIP)** untuk video yang disimpan,
    atau **Unduh semua (ZIP)**.
 
@@ -83,7 +93,7 @@ Environment variable asli (shell atau Dokploy) selalu menang atas isi `.env`.
 | `RANGKAI_MIN_FREE_MB` | `1024` | Sisa disk minimal. Di bawah ini upload ditolak (507) dan antrian dijeda sampai ada ruang lagi. `0` mematikan pengecekan |
 | `RANGKAI_AI_BASE_URL` | kosong | URL API kompatibel OpenAI, berakhiran `/v1`, misalnya 9router lokal `http://127.0.0.1:20128/v1`. Kosong = semua fitur AI mati |
 | `RANGKAI_AI_API_KEY` | kosong | API key untuk URL di atas. Hanya dipakai server, tidak pernah dikirim ke browser atau ditulis ke log |
-| `RANGKAI_LLM_MODEL` | kosong | Model chat untuk menilai kecocokan sambungan antar klip (butuh `RANGKAI_STT_MODEL` juga) dan untuk [Asisten AI](#asisten-ai), misalnya `cx/gpt-6-luna` |
+| `RANGKAI_LLM_MODEL` | kosong | Model chat untuk menilai sambungan antar klip, menilai [draf](#draf-video), membaca cuplikan gambar klip, dan menjalankan [Asisten AI](#asisten-ai), misalnya `cx/gpt-6-luna`. Tanpa `RANGKAI_STT_MODEL`, penilaian hanya memakai bukti visual |
 | `RANGKAI_STT_MODEL` | kosong | Model transkrip suara (Whisper), misalnya `groq/whisper-large-v3` |
 
 Bila `RANGKAI_AI_BASE_URL` diisi, minimal salah satu model wajib diisi. 9router
@@ -106,8 +116,8 @@ Untuk mencegah DNS rebinding (domain penyerang yang diarahkan ke
 header `Host`-nya bukan `localhost`, `*.localhost`, alamat IP, atau nama di
 `RANGKAI_ALLOWED_HOSTS` ditolak dengan `403`. Saat deploy dengan domain
 (misalnya lewat Dokploy), isi `RANGKAI_ALLOWED_HOSTS` dengan domain itu.
-Pratinjau (`GET .../preview`) yang diminta dari situs lain hanya dilayani
-dari cache, jadi halaman lain tidak bisa memicu ffmpeg.
+Video klip untuk pratinjau (`GET .../clips/{clip}/media`) menolak permintaan
+dari situs lain dengan `403`, jadi halaman lain tidak bisa memutar klipmu.
 
 Rangkai tidak punya login. Proteksi ini tidak menggantikan pembatasan siapa
 yang bisa membuka alamat server.
@@ -147,6 +157,11 @@ dan output yang memakainya diproses ulang otomatis saat server start.
 Klip yang lebih baru ditandai `duplicate_of` klip yang lebih lama. Render
 diblokir sampai pengguna menghapus salah satunya atau menandai "Bukan duplikat".
 
+Di luar itu, klip yang ucapannya hampir sama atau gambarnya mirip diberi
+keterangan **Ucapan mirip** atau **Gambar mirip** di kartunya. Ini hanya petunjuk:
+render tidak diblokir, tetapi dua draf yang hanya menukar klip mirip tidak
+dianggap sebagai versi yang benar-benar berbeda.
+
 **Cek visual**. Setelah normalisasi dibuat kartu visual 2×2 (empat cuplikan
 gambar) per klip, dan diperiksa apakah awal klip gelap/hitam atau akhirnya
 gambar diam. Hasilnya hanya peringatan di kartu klip; tidak memengaruhi skor
@@ -156,18 +171,20 @@ oleh worker setelah semua klip dan output selesai.
 **Render** (per kombinasi). Klip yang sudah dinormalisasi disambung dengan
 demuxer concat FFmpeg (`-c copy`), jadi satu video selesai dalam hitungan detik.
 
-**Pratinjau** (per kombinasi, tanpa render). Tombol **Putar** menyambung
-klip ternormalisasi dengan cara yang sama (`-c copy`, tanpa subtitle) ke file
-cache di `data/projects/<id>/previews/`. Permintaan berikutnya memakai file
-itu; klip yang dinormalisasi ulang otomatis memakai file baru. Paling banyak
-dua pratinjau dirakit bersamaan, cache dibatasi 40 file per proyek, dan
-seluruh cache proyek dihapus saat salah satu kliknya dihapus. Subtitle
-pratinjau dikirim terpisah sebagai WebVTT dari transkrip yang sudah diedit.
+**Pratinjau** (kombinasi dan draf, tanpa render). Browser mengambil klip
+ternormalisasi langsung dari server lalu memutarnya berurutan sesuai susunan.
+FFmpeg tidak dipanggil dan tidak ada file gabungan yang dibuat. Alamat video
+memuat revisi klip, jadi klip yang dinormalisasi ulang tidak tertukar dengan
+versi lamanya. Subtitle pratinjau ditampilkan dari transkrip yang sudah diedit.
 
-Render bisa untuk semua kombinasi atau hanya yang dicentang. Output diantrikan
-sesuai urutan yang dicentang (tanpa centang: urutan saran AI bila aktif), dan
-render berikutnya masuk di belakang antrian. Output kombinasi
-lain yang sudah ada tidak disentuh. Bila kombinasi lama tidak berlaku lagi
+**Render draf**. Draf dirender lewat encode ulang karena potongan, efek kamera,
+transisi, B-roll, dan teks layarnya berlaku per draf. Klip asli dan draf lain
+tidak berubah. Hasil ekspor memakai revisi draf yang sama dengan yang diputar.
+
+Render kombinasi hanya mengerjakan yang dicentang. Output diantrikan sesuai
+urutan saran di daftar (lewat API: sesuai urutan `combo_keys`), dan render
+berikutnya masuk di belakang antrian. Output draf dan
+output kombinasi lain yang sudah ada tidak disentuh. Bila kombinasi lama tidak berlaku lagi
 (misalnya CTA baru ditambahkan ke proyek dua segmen), output lamanya dihapus
 saat Render berikutnya, **kecuali** yang sudah ditandai **Simpan**: video itu
 dipertahankan dengan tanda usang dan tetap masuk ZIP pilihan. Jumlah yang
@@ -197,8 +214,11 @@ jadi pasang misalnya `fonts-liberation` di image Docker.
 
 ## Penilaian AI dan pilihan
 
-Butuh `RANGKAI_LLM_MODEL` **dan** `RANGKAI_STT_MODEL`, karena yang dinilai
-adalah transkrip ucapan setiap klip.
+Butuh `RANGKAI_LLM_MODEL`. Dengan `RANGKAI_STT_MODEL`, yang dinilai adalah
+transkrip ucapan setiap klip ditambah deskripsi gambarnya. Tanpa transkrip,
+sambungan dinilai dari deskripsi gambar kedua klip saja dan diberi keterangan
+**Visual**. Bagian ini menjelaskan penilaian kombinasi; penilaian draf ada di
+[Draf video](#draf-video).
 
 **Yang dinilai adalah sambungan, bukan video utuh.** Setiap dua klip yang
 diputar berurutan (H → B, B → C) diperiksa sekali, lalu hasilnya dipakai semua
@@ -223,8 +243,9 @@ sendiri dari bobot setiap kode. Hasilnya:
 - **Cek dulu**: ada masalah ringan.
 - **Tidak cocok**: ada masalah berat (produk atau fakta bertentangan) atau
   skornya di bawah 50.
-- **Tidak dinilai**: salah satu klip tidak punya suara, tidak berisi ucapan
-  (misalnya B-roll), transkripnya gagal, atau klipnya gagal diproses.
+- **Tidak dinilai**: klipnya gagal diproses, atau kedua klip tidak punya bukti
+  yang bisa dibandingkan. Misalnya salah satunya tanpa ucapan (B-roll) atau
+  transkripnya gagal, sedangkan deskripsi gambarnya juga belum ada.
 - **Menunggu AI…** dan **Gagal dinilai** untuk yang belum selesai atau gagal.
 
 Video langsung diberi label **Tidak cocok** begitu sambungan yang sudah
@@ -233,16 +254,17 @@ dinilai atau tidak bisa dinilai.
 
 Alasan selalu berupa judul masalah dan kutipan, misalnya
 `H1 → B2: Merujuk hal yang belum disebut: “nah yang tadi aku bilang”`.
-Kutipan diambil dari transkrip asli, bukan dari tulisan AI, jadi ejaan dan
-tanda bacanya sama dengan transkrip. Rinciannya ada di
+Kutipan ucapan diambil dari transkrip asli, jadi ejaan dan tanda bacanya sama
+dengan transkrip. Pengecualiannya alasan **Sambungan visual perlu dicek (deskripsi
+AI)**, yang mengutip deskripsi gambar buatan AI. Rinciannya ada di
 [docs/api.md](docs/api.md#penilaian-ai).
 
 **AI juga mengurutkan lanjutan.** Untuk setiap hook, semua body dikirim
 sekaligus dan AI memberi nilai **kuat**, **cukup**, atau **lemah** beserta
 alasan singkat dan kutipan; begitu juga setiap body terhadap semua CTA. Itu
 satu panggilan per klip asal (proyek 5 × 5 × 5: 10 panggilan tambahan).
-Nilai `kuat` atau `lemah` tanpa kutipan yang terbukti ada di transkrip
-diturunkan ke `cukup`. Hasilnya menjadi **kecocokan** setiap kombinasi
+Nilai `kuat` atau `lemah` diturunkan ke `cukup` bila kutipannya tidak terbukti ada
+di transkrip, atau di deskripsi gambar untuk klip tanpa transkrip. Hasilnya menjadi **kecocokan** setiap kombinasi
 (rata-rata nilai sambungannya), yang terpisah dari skor dan label di atas
 dan hanya dipakai untuk mengurutkan saran. Bila AI bilang sambungan `kuat`
 padahal penilaian sambungannya menemukan masalah, kombinasi itu diberi tanda
@@ -260,17 +282,19 @@ Catatan perilaku:
 - Penilaian berjalan di latar belakang, satu panggilan sekaligus (urutan
   lanjutan lebih dulu, lalu sambungan), dan tidak pernah menahan render.
   Hasilnya muncul sendiri di halaman proyek.
-- **Lonjakan sekali setelah upgrade.** Karena proyek yang belum dirender kini
-  juga dinilai, start pertama versi ini menilai semua proyek yang sudah ada
-  (terbaru dulu), termasuk yang belum pernah dirender. Jumlah panggilannya sama
-  dengan bila setiap proyek di-Render semua, ditambah urutan lanjutan; hasil
-  yang sudah ada tetap dipakai ulang. Kosongkan `RANGKAI_LLM_MODEL` sementara
+- **Lonjakan sekali setelah upgrade.** Start pertama versi ini menilai proyek
+  lama yang sudah pernah dirender atau disusun (terbaru dulu). Proyek lain baru
+  dinilai setelah **Susun kombinasi** ditekan. Yang dinilai adalah semua
+  sambungan setiap proyek, ditambah urutan lanjutan; hasil yang sudah ada tetap
+  dipakai ulang. Kosongkan `RANGKAI_LLM_MODEL` sementara
   bila belum ingin membayar biaya itu.
-- Video yang salah satu kliknya gagal diproses atau ditandai duplikat kini
+- Video yang salah satu klipnya gagal diproses atau ditandai duplikat kini
   tampil tanpa label AI (sebelumnya **Tidak dinilai** atau **Menunggu AI…**),
-  karena kombinasinya tidak ikut dinilai. Video usang yang disimpan juga
-  tampil tanpa label AI.
-- Hasil disimpan per isi teks, jadi dipakai ulang juga di proyek lain.
+  karena kombinasinya tidak ikut dinilai. Video usang yang disimpan juga tidak
+  dinilai dan tampil dengan keterangan **Tidak dinilai (kombinasi lama)**.
+- Hasil yang sudah ada dipakai ulang selama isinya tidak berubah. Di proyek lain,
+  hasil hanya dipakai ulang bila dinilai murni dari transkrip. Sambungan yang
+  memakai analisis gambar dan urutan lanjutan dinilai lagi di sana.
   Mengedit atau mengulang transkrip membuat sambungannya dinilai ulang;
   perubahan yang hanya menyangkut huruf besar, jumlah spasi, atau tanda baca
   di antara kata tidak.
@@ -289,9 +313,54 @@ Catatan perilaku:
 - Penilaian dan urutan yang gagal dicoba lagi saat **Render** diklik atau saat
   server restart.
 - Menghapus proyek atau klip membuat antrean penilaian dipindai ulang, jadi
-  tidak ada panggilan AI untuk sambungan yang kliknya sudah dihapus.
+  tidak ada panggilan AI untuk sambungan yang klipnya sudah dihapus.
 - Tanpa LLM, tab, Simpan/Buang, dan ZIP pilihan tetap berfungsi; hanya label
   AI yang tidak tampil.
+
+## Draf video
+
+Panel **Draf video** menyusun satu video dari potongan klip mana pun, misalnya
+Hook, dua Body, lalu CTA. Draf hanya menyimpan susunan dan titik potong, jadi
+mengubahnya tidak memproses ulang klip dan tidak memengaruhi draf lain.
+
+- **Susun sendiri.** Klik **Draf baru**, **Buat draf** pada kombinasi, atau
+  **Edit sebagai draf** di pemutar. Setiap potongan bisa digeser, dipangkas,
+  diatur volumenya, dan diberi gerak kamera, transisi, B-roll senyap, atau teks
+  layar. Satu draf memuat paling banyak 32 potongan.
+- **Cari titik potong** menyarankan titik potong dari jeda suara, transkrip, dan
+  gerakan gambar. **Putar saat ini** memutar sambungan sebelum diubah, sedangkan
+  **Terapkan dan putar** menerapkan saran lalu memutar hasilnya. Perubahannya bisa
+  dibatalkan dengan **Urungkan**.
+- **Susun dengan AI** menyiapkan pesan untuk [Asisten AI](#asisten-ai), yang lalu
+  mengusulkan satu draf atau dua sampai tiga alternatif yang benar-benar berbeda.
+  **Usulkan efek AI** mengusulkan efek untuk draf yang dibuka dan menyimpannya
+  sebagai salinan, jadi draf asalnya tetap utuh.
+- **Putar dulu, baru ekspor.** Draf diputar langsung di browser. **Ekspor draf
+  ini** merender satu draf; di panel ranking, **Render pilihan** merender draf
+  yang dicentang.
+
+**Ranking draf AI** menilai draf yang dipilih (paling banyak 16 sekaligus) setelah
+**Nilai pilihan** diklik. AI membaca draf secara utuh: apa janji di pembuka,
+apakah isinya menepati janji itu, dan apakah CTA-nya masih tentang hal yang sama.
+
+- **Tujuan konten** menentukan bobot aspeknya: Balanced, Viral, Sales, UGC,
+  Storytelling, atau Product Showcase. Satu penilaian menghasilkan skor untuk
+  semua tujuan, jadi berganti tujuan tidak memanggil AI lagi.
+- **Skor dihitung server** dari aspek yang dinilai AI, lalu diturunkan bila
+  buktinya sedikit. Draf dengan produk atau fakta yang bertentangan ditandai
+  **Tidak direkomendasikan**, dan skor draf yang buktinya terlalu sedikit ditandai
+  **(sementara)**. Keduanya berada di urutan bawah, tetapi tetap bisa kamu render.
+- **Cek gambar sambungan** sudah tercentang sejak awal dan mengirim gambar
+  sambungan dari maksimal lima draf teratas. Hapus centangnya bila tidak ingin
+  mengirim gambar atau menambah biaya.
+- **Best Variations** mengelompokkan draf yang hanya berbeda di Hook, Body, atau
+  CTA untuk uji A/B.
+- Hasil terakhir disimpan. Selama draf dan klipnya tidak berubah, membuka halaman
+  lagi tidak memanggil AI.
+
+Skor menunjukkan kualitas menurut bukti yang ada, bukan ramalan jumlah penonton
+atau penjualan. Rincian rutenya ada di
+[docs/api.md](docs/api.md#draf-virtual-timeline).
 
 ## Asisten AI
 
@@ -307,10 +376,16 @@ kombinasi, video hasil), dan setiap langkahnya tampil langsung di panel.
   menampilkan alasannya dan fitur lain tetap berjalan normal.
 - **Aksi selalu lewat persetujuan.** Asisten hanya *mengusulkan* aksi
   (potong klip, buang awal hitam atau akhir beku, atur volume, edit atau
-  ulangi transkrip, susun atau render kombinasi, tandai video Simpan/Buang).
+  ulangi transkrip, susun draf atau alternatifnya, beri efek pada salinan draf,
+  susun atau render kombinasi, tandai video Simpan/Buang).
   Usulan tampil sebagai kartu dengan tombol **Jalankan** dan **Batal**, dan
-  baru dijalankan setelah kamu menekan Jalankan. **Hentikan** menghentikan
-  asisten kapan saja.
+  baru dijalankan setelah kamu menekan Jalankan. Menyetujui draf hanya
+  menyimpannya, tidak merendernya. **Hentikan** menghentikan asisten kapan saja.
+- **Draf ditinjau dulu sebelum diusulkan.** Asisten memeriksa potongan di tengah
+  ucapan, alur cerita, dan gambar di sambungan. Bila ada temuan, susunannya
+  diperbaiki sekali lagi sebelum kartu tampil. Temuan yang masih tersisa ditulis
+  sebagai peringatan di kartu, dan tinjauan yang tidak sempat dijalankan dicatat
+  di rinciannya.
 - **Potongan tidak merusak file asli.** Potong klip dan atur volume hanya
   menyimpan jendela waktu dan penguatan, lalu klip dinormalisasi ulang dari
   file upload asli. Potongan bisa dikembalikan kapan saja.
@@ -339,13 +414,17 @@ internal/combo/    → menghitung kombinasi Hook × Body × CTA
 internal/config/   → konfigurasi dari environment variable dan file .env
 internal/dedup/    → menandai klip yang rekamannya sama
 internal/disk/     → membaca sisa ruang disk
-internal/media/    → ffprobe, pangkas jeda, kenyaringan, normalisasi, sidik jari, cek visual, concat, burn subtitle
-internal/score/    → turunan kombinasi dan pasangan klip, verifikasi kutipan, rumus skor AI, dan urutan saran
+internal/eval/     → evaluasi AI yang dijalankan manual (docs/eval.md)
+internal/media/    → ffprobe, pangkas jeda, kenyaringan, normalisasi, sidik jari, cek visual, gerakan, concat, render draf, burn subtitle
+internal/score/    → turunan kombinasi dan pasangan klip, verifikasi kutipan, rumus skor AI, urutan saran, kemiripan klip, titik potong, dan ranking draf
 internal/storage/  → letak file di folder data
 internal/store/    → database SQLite (tanpa CGO) yang sekaligus menjadi antrian
 internal/subtitle/ → memecah transkrip jadi baris subtitle, menulis ASS/SRT
+internal/timeline/ → efek kamera dan transisi draf
 internal/worker/   → goroutine yang memproses klip, membuat transkrip, menilai sambungan klip dengan AI, dan merender output
-web/static/        → UI (HTML/JS/CSS biasa, di-embed ke binary)
+web/static/        → UI tanpa framework, di-embed ke binary
+  css/             → gaya per bagian halaman
+  js/              → modul JavaScript; pages/project/ berisi kombinasi, pemutar, draf, hasil, dan asisten
 ```
 
 Antrian memakai kolom status di database, jadi pekerjaan tidak hilang walau
@@ -360,8 +439,8 @@ membuat server crash terus-menerus.
    percobaan ulang, jeda antrian saat disk penuh, transkrip Whisper + subtitle
    otomatis (selesai)
 3. **Fase 3**: AI menilai kecocokan sambungan antar klip, lalu kamu pilih sendiri video yang disimpan (selesai)
-4. **Prioritas berikutnya** — [Virtual Timeline](docs/virtual-timeline.md),
-   preview langsung, dan penyuntingan per draf. Lanjutkan dengan
-   [penyusunan draf oleh AI dan ranking](docs/ranking.md), lalu ekspor pilihan.
+4. **Fase 4**: [Virtual Timeline](docs/virtual-timeline.md), preview langsung,
+   penyuntingan per draf, [penyusunan draf oleh AI dan ranking](docs/ranking.md),
+   lalu ekspor pilihan (selesai)
 5. **Rencana lanjutan** — generator naskah, caption/hashtag sosmed, BGM ducking
 6. **Terakhir**: Dockerfile untuk deploy di Dokploy

@@ -12,12 +12,14 @@ Error selalu berbentuk:
 | Status | Arti |
 |---|---|
 | 400 | Input tidak valid |
-| 403 | Permintaan yang mengubah data dikirim dari origin lain, atau header `Host` tidak diizinkan (lihat di bawah) |
-| 404 | Proyek / klip / output tidak ditemukan |
-| 409 | Aksi belum bisa dilakukan pada kondisi sekarang (mis. klip masih diproses), atau file yang diupload sama persis dengan klip lain |
+| 403 | Permintaan yang mengubah data dikirim dari origin lain, atau header `Host` tidak diizinkan (lihat di bawah). Juga untuk video klip yang diminta dari situs lain |
+| 404 | Proyek / klip / output / draf tidak ditemukan |
+| 409 | Aksi belum bisa dilakukan pada kondisi sekarang (mis. klip masih diproses, revisi draf sudah berubah, atau ranking draf masih berjalan), atau file yang diupload sama persis dengan klip lain |
 | 413 | Upload terlalu besar |
 | 429 | Asisten AI sedang dipakai di terlalu banyak proyek, atau terlalu banyak tab membuka stream asisten (lihat [Asisten AI](#asisten-ai)) |
-| 503 | Asisten AI tidak aktif di server ini (lihat [Asisten AI](#asisten-ai)) |
+| 502 | Layanan AI gagal atau jawabannya tidak valid saat menilai [draf](#draf-virtual-timeline) |
+| 503 | [Asisten AI](#asisten-ai) atau model AI untuk [draf](#draf-virtual-timeline) tidak aktif di server ini |
+| 504 | Waktu penilaian [draf](#draf-virtual-timeline) habis |
 | 507 | Ruang disk server tidak cukup untuk upload ini |
 
 **Proteksi lintas origin.** Permintaan `POST`, `PUT`, dan `DELETE` yang
@@ -63,13 +65,17 @@ lama tidak akan menunjuk ke klip atau video lain.
   "fps": 30,
   "trim_silence": true,
   "created_at": "2026-12-14T09:00:00.000Z",
-  "arranged_at": "2026-12-14T09:05:00.000Z"
+  "arranged_at": "2026-12-14T09:05:00.000Z",
+  "draft_ai_at": null
 }
 ```
 
 - `arranged_at`: waktu proyek pertama kali disusun (tombol "Susun
   kombinasi", lihat [`POST /api/projects/{id}/arrange`](#post-apiprojectsidarrange),
   atau Render pertama); `null` bila belum pernah.
+- `draft_ai_at`: waktu fitur AI untuk [draf](#draf-virtual-timeline) pertama kali
+  dipakai; `null` bila belum pernah. Setelah terisi, gambar klip dianalisis walau
+  kombinasinya belum disusun.
 
 Ukuran, FPS, dan `trim_silence` ditentukan saat proyek dibuat dan tidak bisa
 diubah, karena setiap klip dinormalisasi memakai pengaturan itu.
@@ -117,6 +123,7 @@ diubah, karena setiap klip dinormalisasi memakai pengaturan itu.
   "edit_end": null,
   "edit_gain_db": 0,
   "src_duration": 5.58,
+  "media_revision": 1,
   "created_at": "..."
 }
 ```
@@ -127,6 +134,10 @@ diubah, karena setiap klip dinormalisasi memakai pengaturan itu.
 - `error`: alasan gagal, termasuk pesan ffmpeg/ffprobe. Path folder data server
   dibuang, jadi yang tersisa hanya path relatif seperti `projects/1/uploads/4.mp4`.
 - `duration_sec`: durasi klip hasil normalisasi, yaitu setelah jeda dipangkas.
+- `media_revision`: naik bila klip dinormalisasi ulang dengan bagian file (awal
+  atau durasi) yang berubah, atau dengan versi pemrosesan yang baru. Perubahan
+  volume saja tidak menaikkannya; kenali lewat `edit_gain_db`. Pratinjau dan draf
+  menyebut keduanya supaya tidak memakai media yang sudah diganti.
 - `trim_start_sec`, `trim_end_sec`: jeda senyap yang dipangkas dari awal dan
   akhir file asli (0 bila tidak ada, atau bila `trim_silence` proyek mati).
 - `loudness_lufs`: kenyaringan audio asli. Saat normalisasi semua klip
@@ -149,8 +160,9 @@ diubah, karena setiap klip dinormalisasi memakai pengaturan itu.
   (halusinasi Whisper) sudah dibuang. Selalu array, kosong bila belum ada.
 - `transcript_error`: alasan transkrip gagal.
 - `transcript_edited`: teksnya sudah diedit manual lewat
-  `PUT /api/clips/{id}/transcript`. Memproses ulang klip atau mengulang
-  transkrip mengganti hasil edit ini.
+  `PUT /api/clips/{id}/transcript`. Hasil edit diganti bila transkrip diulang
+  atau klip diproses ulang dengan bagian file yang berubah. Perubahan volume
+  saja mempertahankannya.
 - `visual_checked`: cek visual sudah dijalankan untuk klip ini. Cek berjalan
   setelah klip selesai dinormalisasi; klip lama dicek belakangan oleh worker
   dengan prioritas paling rendah (setelah klip dan output).
@@ -172,12 +184,15 @@ diubah, karena setiap klip dinormalisasi memakai pengaturan itu.
   ulang sejak field ini ada.
 
 Mengubah potongan atau volume memproses ulang klip itu, lalu mengantrekan ulang
-output yang memakainya, termasuk output yang sedang dirender (`render_rev`
-naik). Transkrip ikut diulang bila bagian file yang dipakai berubah; bila
+output kombinasi yang memakainya, termasuk yang sedang dirender (`render_rev`
+naik). Output hasil ekspor draf tidak ikut dirender ulang; perbarui drafnya lalu
+ekspor lagi. Transkrip ikut diulang bila bagian file yang dipakai berubah; bila
 hanya volume yang diubah, transkrip lama dipertahankan.
 
-Klip yang gagal diproses otomatis dicoba ulang setelah server restart, paling
-banyak 3 kali. Bila cara pemrosesan klip berubah di versi server yang baru,
+Klip atau output yang prosesnya terputus karena server mati dikembalikan ke
+antrean saat server start; bila terputus 3 kali, statusnya menjadi `failed`. Klip
+yang sudah `failed` tidak dicoba ulang oleh restart biasa: ubah potongannya, atau
+hapus lalu upload ulang. Bila cara pemrosesan klip berubah di versi server yang baru,
 klip lama dan output yang memakainya diproses ulang otomatis saat server start.
 
 ### Output
@@ -212,20 +227,25 @@ klip lama dan output yang memakainya diproses ulang otomatis saat server start.
 ```
 
 - Klip yang tidak dipakai bernilai `null` (kombinasi dua segmen).
+- Output hasil ekspor [draf](#draf-virtual-timeline) memiliki ketiga ID klip
+  bernilai `null`, `label` berupa `D<id draf>-v<revisi>` (ditambah `-T<kode>` bila
+  bersubtitle), `ai` bernilai `null`, dan tidak pernah `stale`.
 - `status`: `queued` → `rendering` → `done` | `failed`
-- `subtitles`: transkrip setiap klip dibakar ke video. Output bersubtitle
-  menunggu sampai transkrip semua kliknya selesai, lalu otomatis dirender ulang
-  setiap kali transkrip salah satu kliknya diedit atau diulang.
+- `subtitles`: transkrip setiap klip dibakar ke video. Output kombinasi
+  bersubtitle menunggu sampai transkrip semua klipnya selesai, lalu otomatis
+  dirender ulang setiap kali transkrip salah satu klipnya diedit atau diulang.
+  Output draf memakai teks saat diekspor; ekspor lagi setelah transkrip berubah.
 - `pick`: pilihanmu atas video ini: `none` (belum dipilih), `keep`
   (disimpan), atau `drop` (dibuang). Selalu ada; default `none`. Diubah lewat
   `POST /api/projects/{id}/picks`. Mengubah pilihan tidak mengubah
   `updated_at`, jadi video yang sedang diputar tidak dimuat ulang. Video yang
   dibuang tidak dihapus dan tetap masuk ZIP "Unduh semua".
-- `render_rev`: naik setiap kali output ini diantrikan ulang (render ulang
-  karena gagal, pilihan `subtitles` berubah, transkrip kliknya diedit, atau
-  kliknya dipotong). Mulai dari 0 untuk output baru. UI memakainya untuk
-  mengenali video yang dirender ulang (mis. setelah usulan Asisten AI
-  dijalankan).
+- `render_rev`: naik bila output ini diantrikan ulang karena gagal lalu dirender
+  lagi, pilihan `subtitles` berubah, transkrip klipnya berubah, atau potongan
+  maupun volume klipnya diubah. Mulai dari 0 untuk output baru. UI memakainya
+  untuk mengenali video yang dirender ulang (mis. setelah usulan Asisten AI
+  dijalankan). Pengantrean ulang saat server start (render terputus atau versi
+  pemrosesan klip baru) tidak menaikkannya; yang berubah hanya `updated_at`.
 - `stale`: kombinasi video ini tidak berlaku lagi, karena ada segmen yang
   dulu kosong kini terisi (mis. CTA ditambahkan ke proyek dua segmen) atau
   sebaliknya. Yang dihitung adalah kombinasi dari **semua** klip proyek,
@@ -234,7 +254,7 @@ klip lama dan output yang memakainya diproses ulang otomatis saat server start.
   berikutnya, kecuali yang `pick`-nya `keep` (lihat
   [Render](#post-apiprojectsidrender)).
 - `ai`: penilaian AI atas sambungan antar klip di video ini, atau `null` bila
-  penilaian AI mati, outputnya `stale`, atau salah satu kliknya gagal
+  penilaian AI mati, outputnya `stale`, atau salah satu klipnya gagal
   diproses / ditandai duplikat (kombinasinya tidak ikut dinilai; lihat
   [Penilaian AI](#penilaian-ai)).
   - `state`: `good` | `unsure` | `bad` | `pending` | `failed` | `unscored`
@@ -270,9 +290,9 @@ transkripsi otomatis secara terpisah.
 bagian yang terisi, mengikuti urutan Hook → Body → CTA. Klip gagal dan
 duplikat tidak ikut dalam saran. AI menilai pasangan klip dan mengurutkan
 kandidat lanjutan. Saran (`ai_slots`, `ai_combos`) tersedia sebelum render.
-Format draf [Virtual Timeline](virtual-timeline.md) dan penyusunan oleh AI
-dengan beberapa Body masih dalam [roadmap](ranking.md). Preview dan render
-saat ini tetap memakai kunci kombinasi klasik.
+Susunan bebas dengan beberapa Body atau potongan khusus disimpan sebagai draf dan
+dinilai terpisah (lihat [Draf](#draf-virtual-timeline)). Bagian ini hanya
+membahas kombinasi.
 
 Penilaian pasangan mencakup dua jenis pemeriksaan.
 
@@ -374,7 +394,7 @@ daripada pasangan, supaya saran cepat muncul.
   sekitar 2 menit supaya AI tidak terus dipanggil untuk hasil yang tidak bisa
   disimpan.
 - Menghapus proyek atau klip membuat antrean penilaian dipindai ulang, jadi
-  tidak ada panggilan AI untuk pasangan yang kliknya sudah dihapus.
+  tidak ada panggilan AI untuk pasangan yang klipnya sudah dihapus.
 
 Aturan jeda, timeout, dan "dicoba lagi saat Render atau restart" di atas
 berlaku sama untuk urutan lanjutan.
@@ -460,6 +480,10 @@ Body: `{ "name": "Serum Glow", "width": 1080, "height": 1920, "fps": 30, "trim_s
 {
   "project": Project,
   "clips": [Clip, ...],
+  "captions": { "7": [{ "start": 0.0, "end": 2.1, "text": "Kulitku kusam banget dulu" }] },
+  "similar": [{ "a": 9, "b": 10, "basis": "ucapan" }],
+  "drafts": [{ "draft_id": 42, "name": "Masalah dan solusi", "revision": 3 }],
+  "draft_rank_limit": 16,
   "outputs": [Output, ...],
   "queue_paused": "",
   "stt_enabled": true,
@@ -484,6 +508,7 @@ Body: `{ "name": "Serum Glow", "width": 1080, "height": 1920, "fps": 30, "trim_s
   "arranged": true,
   "ai_progress": { "done": 9, "total": 12 },
   "ai_reviews": {},
+  "ai_vision": { "done": 5, "total": 6, "failed": 0, "off": false, "waiting": [13] },
   "queued_count": 3,
   "queued_next": "H2-B1-C1"
 }
@@ -510,7 +535,7 @@ SlotView:
       "konflik": true
     },
     { "clip_id": 10, "label": "B2", "nilai": "cukup", "kutipan_a": "", "kutipan_b": "", "alasan": "Masih satu produk, tanpa sambungan khusus.", "diturunkan": false, "konflik": false },
-    { "clip_id": 13, "label": "B3", "nilai": "tak_dinilai", "kutipan_a": "", "kutipan_b": "", "alasan": "Klip B3 tidak punya suara.", "diturunkan": false, "konflik": false }
+    { "clip_id": 13, "label": "B3", "nilai": "tak_dinilai", "kutipan_a": "", "kutipan_b": "", "alasan": "Data visual salah satu klip belum tersedia.", "diturunkan": false, "konflik": false }
   ]
 }
 ```
@@ -527,9 +552,9 @@ ComboView:
   "output_subtitles": true,
   "ai": { "state": "unsure", "score": 55, "pairs": ["7-9", "9-11", "7-11"], "kecocokan": 0.5, "cek_dulu": true },
   "segments": [
-    { "clip_id": 7, "label": "H1", "segment": "hook", "start": 0, "duration": 3.2 },
-    { "clip_id": 9, "label": "B1", "segment": "body", "start": 3.2, "duration": 8.5 },
-    { "clip_id": 11, "label": "C1", "segment": "cta", "start": 11.7, "duration": 4 }
+    { "media_revision": 1, "clip_id": 7, "label": "H1", "segment": "hook", "start": 0, "duration": 3.2 },
+    { "media_revision": 1, "clip_id": 9, "label": "B1", "segment": "body", "start": 3.2, "duration": 8.5 },
+    { "media_revision": 2, "clip_id": 11, "label": "C1", "segment": "cta", "start": 11.7, "duration": 4 }
   ],
   "cuts": [
     { "at": 3.2, "nilai": "kuat", "alasan": "Body langsung menjawab pertanyaan di akhir hook." },
@@ -541,6 +566,13 @@ ComboView:
 `queue_paused` dan `stt_enabled` sama dengan di `/api/health`, supaya UI bisa
 menampilkan peringatan dan opsi subtitle tanpa memanggil endpoint lain.
 
+- `captions`: baris subtitle setiap klip (kunci: ID klip) dari transkrip yang sudah
+  diedit, dipotong sama seperti subtitle render. Klip tanpa teks tidak disertakan.
+- `similar`: pasangan klip sebagian yang hampir sama. `basis` berisi `ucapan` atau
+  `gambar`. Ini hanya petunjuk dan tidak memblokir render.
+- `drafts`: daftar draf tanpa `segments`, terbaru dulu.
+- `draft_rank_limit`: jumlah draf terbanyak untuk satu kali
+  [ranking](#post-apiprojectsiddraftsrank); 0 bila model AI tidak aktif.
 - `ai_scoring` menunjukkan apakah [penilaian AI](#penilaian-ai) dikonfigurasi.
   Bila `false`, `ai_pairs` bernilai `{}` dan setiap `outputs[].ai`
   bernilai `null`. Pilihan Simpan/Buang dan ZIP pilihan tetap berfungsi.
@@ -567,7 +599,7 @@ menampilkan peringatan dan opsi subtitle tanpa memanggil endpoint lain.
     `Kalimat diulang: “kulit cerah” vs “kulit cerah”`. Kutipan lebih
     dari 60 karakter dipotong dengan `…`. Selalu array.
   - `note`: keterangan untuk state `pending`, `failed`, dan `unscored`, mis.
-    `Menunggu transkrip H1.`, `Klip B2 tidak punya suara.`, atau
+    `Menunggu transkrip H1.`, `Data visual salah satu klip belum tersedia.`, atau
     `Penilaian AI gagal: …. Tekan Render untuk mencoba lagi.`; `""` bila
     sudah dinilai.
 - `ai_ranking`: urutan lanjutan aktif (sama dengan `ai_scoring`, tetapi
@@ -601,8 +633,8 @@ menampilkan peringatan dan opsi subtitle tanpa memanggil endpoint lain.
     disusun.
   - `segments`: timeline pratinjau, satu item per klip sesuai urutan putar.
     `start` dan `duration` dalam detik (dibulatkan ke milidetik), dari
-    durasi klip ternormalisasi, jadi sama dengan video
-    [pratinjau](#get-apiprojectsidpreviewcombokey). `null` bila ada klip yang
+    durasi klip ternormalisasi. Pemutar memakai `media_revision` untuk mengambil
+    [video klip](#get-apiprojectsidclipsclipmedia). `null` bila ada klip yang
     belum `ready` (durasinya belum pasti).
   - `cuts`: sambungan antarklip, `len(clip_ids) - 1` item. `at` adalah detik
     titik sambungan (= `segments[i+1].start`). `nilai` (`kuat` | `cukup` |
@@ -613,7 +645,7 @@ menampilkan peringatan dan opsi subtitle tanpa memanggil endpoint lain.
 - `combo_total`: jumlah semua kombinasi saran; bisa lebih dari 200 (panjang
   `ai_combos`).
 - `arranged`: proyek sudah disusun (`project.arranged_at` terisi) atau sudah
-  punya output. Selama `false`, penilaian AI belum berjalan untuk proyek ini:
+  punya output kombinasi. Output draf tidak dihitung. Selama `false`, penilaian AI belum berjalan untuk proyek ini:
   `ai_pairs` bernilai `{}`, `ai_slots` bernilai `[]`, setiap `ai` bernilai
   `null`, dan `ai_combos` memakai urutan Hook → Body → CTA.
 - `ai_progress`: kemajuan penilaian AI kombinasi saran. `total` = jumlah
@@ -621,11 +653,14 @@ menampilkan peringatan dan opsi subtitle tanpa memanggil endpoint lain.
   tidak lagi `pending` (sudah dinilai, tidak bisa dinilai, atau gagal).
   Jika tersedia, `visual_clips` menghitung klip dengan analisis visual.
   `ai_progress` bernilai `null` bila AI mati atau proyek belum disusun.
-- `ai_reviews` memetakan ID klip ke hasil analisis yang tersedia untuk
-  preview. Nilainya `null` jika belum ada ringkasan AI dan `{}` jika ringkasan
-  belum memuat analisis visual. Entri dapat memuat `produk`, `kreatif`,
-  `gerak`, `sinkronisasi`, `visual_saja`, dan `potongan`. Saran potongan
-  berlaku pada klip terkait dan belum diterapkan ke kombinasi.
+- `ai_reviews` memetakan ID klip ke hasil analisis gambar klip itu. Nilainya
+  `null` bila AI mati, atau proyek belum disusun dan belum memakai fitur AI draf;
+  `{}` bila belum ada klip yang selesai dianalisis. Entri dapat memuat `produk`,
+  `kreatif`, `gerak`, `sinkronisasi`, `visual_saja`, dan `potongan`. Saran
+  potongan berlaku pada klip terkait dan belum diterapkan ke kombinasi.
+- `ai_vision`: kemajuan analisis gambar klip, dengan syarat `null` yang sama.
+  `waiting` memuat ID klip yang belum selesai, dan `off` bernilai `true` bila
+  model tidak menerima gambar.
 - `queued_count`: jumlah output berstatus `queued`.
 - `queued_next`: label output yang akan dirender berikutnya (urutan antrian,
   lihat Render), atau `""` bila antrian kosong.
@@ -639,7 +674,7 @@ Tombol **Susun kombinasi** memanggil endpoint ini tanpa body. Server memeriksa
 apakah kombinasi tersedia, menandai proyek sudah disusun, lalu membangunkan
 worker. AI dapat mulai menilai kombinasi yang dibentuk server. Klien membaca
 hasil bertahap melalui `ai_combos` di GET proyek. Permintaan ini tidak
-memulai render dan tidak menghasilkan timeline dengan potongan khusus.
+memulai render dan tidak membuat [draf](#draf-virtual-timeline).
 
 Pemanggilan ulang tidak mengubah `arranged_at`. Render juga menandai proyek
 tersusun sehingga proyek lama yang sudah punya output tetap dapat dinilai.
@@ -657,54 +692,29 @@ tersusun sehingga proyek lama yang sudah punya output tetap dapat dinilai.
 | 404 | `Proyek tidak ditemukan.` |
 | 409 | `Belum ada kombinasi. Isi minimal dua bagian (Hook, Body, CTA) dulu.` |
 
-### `GET /api/projects/{id}/preview?combo=<key>`
-Endpoint ini menyajikan MP4 gabungan (`video/mp4`) dari cache atau merakitnya
-saat diminta. FFmpeg menyambung klip ternormalisasi dengan `-c copy` tanpa
-encode ulang atau subtitle. Pemutaran langsung dari tiap klip di browser
-direncanakan dalam [Virtual Timeline](virtual-timeline.md).
+### `GET /api/projects/{id}/clips/{clip}/media`
+Video satu klip hasil normalisasi (`video/mp4`). Pemutar di UI memakai endpoint
+ini untuk memutar kombinasi dan draf langsung di browser. Server tidak merakit
+file gabungan dan tidak memanggil FFmpeg.
 
-Endpoint mendukung Range (scrub), `Cache-Control: private, max-age=0,
-must-revalidate`, dan `ETag` kuat dari nama file cache, jadi `If-Range`
-tetap cocok walau waktu ubah file diperbarui saat dilayani.
+Parameter query:
 
-- `combo`: `ai_combos[].key`. Hanya kombinasi saran (klip gagal dan duplikat
-  tidak ikut).
-- File disimpan di cache `projects/{id}/previews/` dengan nama
-  `sha256(kunci)[:16].mp4`; kuncinya combo key + id, ukuran, dan waktu ubah
-  file setiap klip ternormalisasi. Klip yang dinormalisasi ulang otomatis
-  memakai file baru. Nama file tidak pernah berasal dari input.
-- Permintaan pertama merakit file di goroutine request (bukan antrian
-  render): permintaan ganda untuk kombinasi yang sama menunggu satu
-  perakitan, paling banyak 2 perakitan berjalan bersamaan di seluruh server,
-  dan satu permintaan dibatasi 30 detik.
-- Cache dibatasi 40 file per proyek; yang paling lama tidak diakses dihapus
-  lebih dulu. Seluruh cache proyek dihapus saat salah satu kliknya dihapus
-  (dan bersama proyeknya). File sementara yang tertinggal dibersihkan saat
-  server start.
-- Permintaan yang ditandai browser berasal dari situs lain
-  (`Sec-Fetch-Site: cross-site` atau `same-site`, misalnya `<video src>` di
-  halaman lain) hanya dilayani dari cache: tidak merakit, tidak memangkas
-  cache, dan tidak memperbarui waktu ubah. Bila belum ada di cache → `403`.
+- `rev` (wajib): `media_revision` klip.
+- `gain` (opsional, default 0): `edit_gain_db` klip. Keduanya harus cocok dengan
+  keadaan klip sekarang, jadi media yang sudah diganti tidak pernah tertukar.
+
+Mendukung Range untuk menggeser posisi, dengan `Cache-Control: private, no-cache`,
+`ETag` dari revisi klip, dan `Cross-Origin-Resource-Policy: same-origin`.
 
 | Status | Pesan |
 |---|---|
-| 400 | `ID tidak valid.` / `Pilih kombinasi untuk pratinjau.` (tanpa `combo`) |
-| 403 | `Pratinjau dari situs lain hanya dilayani bila sudah tersedia.` |
-| 404 | `Proyek tidak ditemukan.` / `Kombinasi tidak ditemukan.` (key tidak pernah disebut di pesan) |
-| 409 | `Klip belum selesai diproses.` (ada klip yang belum `ready` atau file ternormalisasinya belum ada) |
-| 500 | `Gagal menyiapkan pratinjau.` (detail ffmpeg hanya dicatat di log server) |
-| 503 | `Pratinjau sedang sibuk. Coba lagi sebentar.` (giliran perakitan tidak didapat dalam 30 detik) |
+| 400 | `Revisi media tidak valid.` / `Volume sumber tidak valid.` |
+| 403 | `Akses media ditolak.` (`Sec-Fetch-Site: cross-site` atau `same-site`) |
+| 404 | `Media tidak tersedia.` |
+| 409 | `Klip belum siap, sudah berubah, atau tidak tersedia di proyek ini.` |
 
-### `GET /api/projects/{id}/preview.vtt?combo=<key>`
-Subtitle pratinjau (`text/vtt; charset=utf-8`, `Cache-Control: no-store`)
-untuk ditampilkan sebagai `<track>` di atas video pratinjau, bukan dibakar.
-Teksnya transkrip setiap klip (yang sudah diedit), dipotong sama seperti
-subtitle render, lalu digeser sesuai durasi kumulatif klip ternormalisasi.
-`&`, `<`, `>` di-escape dan baris baru dirapatkan, jadi teks tidak bisa
-membentuk baris waktu (`-->`). Klip tanpa transkrip selesai dilewati.
-
-`204` bila tidak ada teks sama sekali. Status error sama dengan
-`/preview` (400 / 404 / 409).
+Subtitle pratinjau disusun di browser dari `captions` pada
+[GET proyek](#get-apiprojectsid).
 
 ### `DELETE /api/projects/{id}`
 Menghapus proyek beserta semua klip, output, dan file-nya. Antrean penilaian
@@ -743,7 +753,7 @@ Server bisa menolak sebelum file selesai terkirim, jadi UI memeriksa
 
 ### `DELETE /api/clips/{id}`
 Menghapus klip, file-nya (termasuk salinan bersubtitle dan kartu visual), dan semua output
-yang memakai klip itu. Tanda duplikat di proyek dihitung ulang. Antrean
+kombinasi yang memakai klip itu. Output hasil ekspor draf tetap ada. Tanda duplikat di proyek dihitung ulang. Antrean
 penilaian AI dipindai ulang, jadi pasangan yang memakai klip ini dan masih
 antre dibuang tanpa memanggil AI. `204`
 
@@ -757,7 +767,8 @@ Body: `{ "segments": [{ "text": "Kulitku kusam banget dulu" }, { "text": "" }] }
 - Teks yang dikosongkan membuang segmen itu dari subtitle.
 - Spasi berlebih dirapikan; maksimal 500 karakter per segmen.
 
-Output bersubtitle yang memakai klip ini dirender ulang, termasuk yang gagal.
+Output kombinasi bersubtitle yang memakai klip ini dirender ulang, termasuk yang
+gagal.
 
 `200` → Clip. `400` bila jumlah segmen tidak sama; `409` bila transkripnya
 belum `done`.
@@ -788,18 +799,16 @@ bila kartunya belum dibuat, gagal dibuat, atau file-nya hilang. Menghapus
 klip ikut menghapus kartunya.
 
 ### `POST /api/projects/{id}/render`
-Body opsional: `{ "subtitles": true, "combo_keys": ["7-9-11", "8-9-11"] }`.
+Body: `{ "subtitles": true, "combo_keys": ["7-9-11", "8-9-11"] }`.
 
 - `subtitles`: default `false`.
-- `combo_keys`: kombinasi yang dirender, diambil dari `ai_combos[].key`.
-  Tidak dikirim atau `null` → semua kombinasi. Array kosong **tidak** berarti
-  semua: ditolak `400`. Maksimal 5000 key; key ganda dihitung sekali.
+- `combo_keys` (wajib): kombinasi yang dirender, diambil dari `ai_combos[].key`.
+  Tidak dikirim, `null`, atau array kosong ditolak `400`; tidak ada nilai yang
+  berarti "semua". Maksimal 5000 key; key ganda dihitung sekali.
 
 **Urutan antrian.** Output diantrikan sesuai urutan `combo_keys` (UI
-mengirim kombinasi yang dicentang dalam urutan saran). Tanpa `combo_keys`:
-urutan saran AI bila penilaian AI aktif, selain itu urutan Hook → Body →
-CTA. Render berikutnya masuk antrian setelah output yang sudah antre. Render
-juga menandai proyek tersusun (`arranged_at`), sama dengan
+mengirim kombinasi yang dicentang dalam urutan saran). Render berikutnya masuk
+antrian setelah output yang sudah antre. Render juga menandai proyek tersusun (`arranged_at`), sama dengan
 [Susun kombinasi](#post-apiprojectsidarrange).
 
 Membuat output untuk setiap kombinasi terpilih dari klip berstatus `ready`:
@@ -810,15 +819,16 @@ Membuat output untuk setiap kombinasi terpilih dari klip berstatus `ready`:
 Kombinasi yang sudah pernah dibuat tidak dibuat ulang; yang `failed` diantrikan
 lagi, begitu juga yang pilihan `subtitles`-nya berbeda dari render sebelumnya.
 Output kombinasi yang masih berlaku tetapi tidak dipilih tidak disentuh
-(status, file, dan `pick`-nya tetap). Render tidak pernah mengubah `pick`.
+(status, file, dan `pick`-nya tetap), begitu juga output draf. Render tidak
+pernah mengubah `pick`.
 
 **Output usang** (`stale`, kombinasinya tidak berlaku lagi) dihapus beserta
 file-nya, **kecuali** yang `pick`-nya `keep`: output itu dipertahankan,
 tetap `stale: true`, dan tetap masuk ZIP `?pick=keep`. Untuk membuangnya,
-ubah pilihannya lalu Render lagi, atau hapus kliknya.
+ubah pilihannya lalu Render lagi, atau hapus klipnya.
 
 Dengan `subtitles`, klip yang belum punya transkrip ikut diantrikan
-transkripnya, dan outputnya menunggu sampai transkrip semua kliknya selesai.
+transkripnya, dan outputnya menunggu sampai transkrip semua klipnya selesai.
 Klip tanpa audio dipakai apa adanya.
 
 `202` →
@@ -835,7 +845,7 @@ Klip tanpa audio dipakai apa adanya.
 }
 ```
 
-- `total`: jumlah kombinasi yang dirender (semua bila tanpa `combo_keys`).
+- `total`: jumlah kombinasi yang dirender.
 - `combos`: jumlah semua kombinasi proyek.
 - `queued`: output yang baru diantrikan.
 - `ai_pending`: jumlah penilaian AI (pasangan + urutan lanjutan) yang masih
@@ -843,8 +853,7 @@ Klip tanpa audio dipakai apa adanya.
   bila penilaian AI mati atau semuanya sudah dinilai. Pasangan atau slot yang
   klip / transkripnya belum siap belum dihitung; itu dinilai otomatis begitu
   siap.
-- `ai_pending_total`: sama, untuk semua kombinasi proyek. Sama dengan
-  `ai_pending` bila `combo_keys` tidak dikirim.
+- `ai_pending_total`: sama, untuk semua kombinasi proyek.
 - `removed`: output usang yang dihapus.
 - `kept_stale`: output usang yang dipertahankan karena `pick: "keep"`.
 
@@ -853,8 +862,8 @@ urutan yang gagal di proyek ini (termasuk yang gagal karena timeout atau
 error 5xx berulang) supaya dicoba lagi. Render tidak pernah menunggu atau
 ditolak karena penilaian AI.
 
-`400` bila `subtitles` diminta tetapi STT tidak aktif, bila `combo_keys`
-kosong (`Pilih minimal satu kombinasi.`), atau lebih dari 5000
+`400` bila `subtitles` diminta tetapi STT tidak aktif, bila `combo_keys` kosong
+atau tidak dikirim (`Pilih minimal satu kombinasi.`), atau lebih dari 5000
 (`Terlalu banyak kombinasi dipilih (maksimal 5000).`).
 
 `409` bila masih ada klip yang belum selesai diproses, ada klip yang gagal,
@@ -865,9 +874,9 @@ ada klip yang ditandai duplikat, kurang dari dua segmen yang terisi,
 key yang dikirim tidak pernah disebut di pesan). Pada semua penolakan ini
 tidak ada output yang dibuat atau dihapus.
 
-Output baru dirender setelah semua kliknya `ready`. Bila salah satu kliknya
+Output baru dirender setelah semua klipnya `ready`. Bila salah satu klipnya
 gagal diproses, output yang masih antri ikut `failed`. Begitu juga output
-bersubtitle bila transkrip salah satu kliknya gagal; output itu dirender ulang
+bersubtitle bila transkrip salah satu klipnya gagal; output itu dirender ulang
 otomatis begitu transkripnya berhasil diulang.
 
 ### `POST /api/projects/{id}/picks`
@@ -912,13 +921,271 @@ Tambahkan `?pick=keep` untuk ZIP pilihan: hanya output `done` dengan
 | 409 | `Belum ada video yang selesai dirender.` (tanpa `pick`) |
 | 409 | `Belum ada video Disimpan yang selesai dirender.` (dengan `?pick=keep`) |
 
+## Draf (Virtual Timeline)
+
+Draf adalah daftar potongan klip berurutan yang tidak terikat pola satu klip per
+bagian. Menyimpan, memutar, dan menilai draf tidak menormalisasi ulang klip dan
+tidak mengantrekan render. Latar belakang rancangannya ada di
+[Virtual Timeline](virtual-timeline.md).
+
+### Objek Draft
+
+```json
+{
+  "draft_id": 42,
+  "name": "Masalah dan solusi",
+  "revision": 3,
+  "segments": [
+    {
+      "clip_id": 3,
+      "media_revision": 1,
+      "in_frame": 45,
+      "out_frame": 135,
+      "volume": 1,
+      "camera": { "type": "zoom-in", "amount_pct": 8, "focus": "center" },
+      "transition": { "type": "fade", "frames": 8 },
+      "layers": [
+        {
+          "type": "video",
+          "clip_id": 12,
+          "media_revision": 1,
+          "in_frame": 0,
+          "out_frame": 45,
+          "volume": 0,
+          "start_frame": 15,
+          "position": "top-right",
+          "width_pct": 36
+        },
+        {
+          "type": "text",
+          "text": "Kulit kusam?",
+          "style": "headline",
+          "position": "top",
+          "start_frame": 0,
+          "duration_frames": 60
+        }
+      ]
+    },
+    { "clip_id": 7, "media_revision": 2, "in_frame": 60, "out_frame": 300, "volume": 0.9 }
+  ]
+}
+```
+
+- `name`: 1–100 karakter. `segments`: 1–32 potongan.
+- `revision`: naik 1 setiap kali draf disimpan. Penyimpanan, penghapusan, ranking,
+  dan ekspor menyebut revisi yang dimaksud, jadi perubahan lama tidak menimpa
+  yang baru.
+- `media_revision` dan `source_gain_db` (dihilangkan bila 0) harus sama dengan
+  `media_revision` dan `edit_gain_db` klip saat ini.
+- `in_frame` termasuk dalam potongan dan `out_frame` adalah frame pertama
+  setelahnya: `0 ≤ in_frame < out_frame ≤ jumlah frame klip`. Frame dihitung dari
+  nol pada klip hasil normalisasi memakai FPS proyek.
+- `volume`: 0–1.
+- `camera` (opsional): `type` berisi `zoom-in`, `zoom-out`, `pan-left`,
+  `pan-right`, `pan-up`, atau `pan-down`; `amount_pct` 1–30. `focus` hanya untuk
+  zoom: `center`, `left`, `right`, `top`, `bottom`, `top-left`, `top-right`,
+  `bottom-left`, atau `bottom-right`.
+- `transition` (opsional, bukan pada potongan terakhir): `type` berisi `fade` atau
+  `dissolve`; `frames` minimal 2, paling banyak satu detik dan tidak lebih dari
+  separuh potongan terpendek di sambungan itu. `dissolve` menumpuk kedua
+  potongan, sehingga durasi draf berkurang sebanyak `frames`.
+- `layers` (opsional): paling banyak 4 B-roll dan 4 teks per potongan, serta 32
+  B-roll per draf. `start_frame` dihitung dari awal potongan. Lapisan sejenis
+  tidak boleh bertumpuk, dan lapisan tidak boleh masuk ke bagian `dissolve`.
+  - `video`: B-roll senyap (`volume` selalu 0). `position` kosong atau `full`
+    memenuhi layar; `top-left`, `top-right`, `bottom-left`, dan `bottom-right`
+    memakai `width_pct` 20–60.
+  - `text`: paling panjang 60 karakter tanpa `{`, `}`, dan `\`. `style` berisi
+    `headline`, `badge`, atau `cta`; `position` berisi `top`, `center`, atau
+    `bottom`.
+
+Klip yang dipakai harus berstatus `ready` dan tidak ditandai duplikat.
+
+Error yang berlaku untuk endpoint draf:
+
+| Status | Pesan |
+|---|---|
+| 400 | Penjelasan aturan yang dilanggar (susunan, lapisan, kamera, atau transisi) |
+| 404 | `Proyek atau draf tidak ditemukan.` |
+| 409 | `Draf sudah berubah atau dihapus. Buka ulang atau simpan sebagai salinan.` |
+| 409 | `Klip belum siap, sudah berubah, atau tidak tersedia di proyek ini.` |
+
+### `POST /api/projects/{id}/drafts`
+Menyimpan draf baru. Body: objek Draft tanpa `draft_id` dan `revision` (atau
+keduanya 0). `201` → Draft. `400` → `Draf baru belum memiliki ID.` bila `draft_id`
+diisi, atau `Periksa nama draf, jumlah segmen, rentang frame, volume, dan posisi B-roll.`
+bila hanya `revision` yang diisi.
+
+### `GET /api/projects/{id}/drafts/{draft}`
+`200` → Draft lengkap dengan `segments`.
+
+### `PUT /api/projects/{id}/drafts/{draft}`
+Mengganti isi draf. Body: objek Draft dengan `revision` yang sedang dibuka.
+`200` → Draft dengan `revision` yang sudah naik. `400` → `ID draf tidak cocok.`
+bila `draft_id` di body berbeda dengan alamatnya. `409` bila revisinya sudah
+berubah.
+
+### `DELETE /api/projects/{id}/drafts/{draft}?revision=N`
+Menghapus draf pada revisi itu. Video yang sudah diekspor tetap ada. `204`.
+`400` → `Revisi draf tidak valid.`
+
+### `POST /api/projects/{id}/drafts/cuts`
+Menyarankan titik potong di setiap sambungan dari jeda suara, transkrip, dan
+gerakan gambar yang sudah tersimpan. Tidak memanggil AI dan tidak mengubah draf.
+Body: objek Draft (boleh belum disimpan). `200` → array:
+
+```json
+[
+  { "after": 1, "out_frame": 128, "in_frame": 64, "reason": "..." }
+]
+```
+
+- `after`: sambungan setelah potongan ke-`after`, dihitung dari 1.
+- `out_frame` berlaku untuk potongan sebelum sambungan dan `in_frame` untuk
+  potongan sesudahnya.
+- Yang dilewati: sambungan `dissolve`, dua potongan bersambung dari klip yang
+  sama, dan sambungan yang titik potong terbaiknya hanya sedikit lebih baik
+  daripada potongan sekarang. Array bisa kosong (`[]`).
+
+### `POST /api/projects/{id}/drafts/analyze`
+Menyiapkan bahan visual untuk fitur AI draf: menandai `draft_ai_at` proyek dan
+mencoba lagi analisis gambar yang gagal. `200` → objek `ai_vision` (lihat
+[GET proyek](#get-apiprojectsid)). `503` → `Model AI belum tersedia.`
+
+### `POST /api/projects/{id}/drafts/rank`
+Menilai 1–16 draf tersimpan dengan AI. Permintaan menunggu sampai penilaian
+selesai, paling lama 3 menit, dan penilaian tetap berjalan walau koneksinya
+ditutup. Satu proyek hanya menjalankan satu penilaian.
+
+```json
+{
+  "drafts": [{ "draft_id": 42, "revision": 3 }, { "draft_id": 43, "revision": 1 }],
+  "check_visual": true,
+  "goal": "balanced"
+}
+```
+
+- `goal`: `balanced` (default), `viral`, `sales`, `ugc`, `storytelling`, atau
+  `showcase`.
+- `check_visual`: kirim juga gambar di titik sambungan untuk paling banyak lima
+  draf teratas. Bila model tidak menerima gambar, draf diberi peringatan.
+
+`200` →
+
+```json
+{
+  "running": false,
+  "drafts": [{ "draft_id": 42, "revision": 3 }, { "draft_id": 43, "revision": 1 }],
+  "check_visual": true,
+  "goal": "balanced",
+  "ranks": [
+    {
+      "draft_id": 42,
+      "revision": 3,
+      "joins": [{ "after": 1, "score": 72, "reason": "..." }],
+      "join_count": 1,
+      "visual_updated": true,
+      "score": 74,
+      "evidence": 90,
+      "aspects": { "hook": 82, "cerita": 78, "visual": 72, "retensi": 80, "pesan": 85, "cta": 70, "potongan": 75 },
+      "reason": "...",
+      "review_segment": 1,
+      "arc": {
+        "summary": "...",
+        "promise": "kulit kusam hilang",
+        "body": "menepati",
+        "cta": "nyambung"
+      },
+      "scores": { "balanced": 74, "viral": 75, "sales": 75, "ugc": 75, "storytelling": 74, "showcase": 73 },
+      "confidence": "tinggi",
+      "parts": [{ "clip_id": 3, "in": 1.5, "out": 4.5 }, { "clip_id": 7, "in": 2, "out": 10 }],
+      "duration_sec": 11
+    }
+  ],
+  "clip_ids": [3, 4, 7, 12],
+  "goals": { "balanced": { "hook": 20, "cerita": 20 } },
+  "variations": [{ "role": "hook", "draft_ids": [42, 43] }]
+}
+```
+
+Angka di contoh hanya ilustrasi. Hasil sebenarnya memuat `ranks` untuk setiap draf
+yang diminta, dan `goals` memuat bobot kedelapan aspek untuk semua tujuan.
+
+- `ranks` sudah diurutkan untuk `goal`: draf tanpa konflik dulu, lalu yang
+  buktinya cukup, lalu skor tertinggi.
+- `score` adalah `scores[goal]`. `scores` memuat skor semua tujuan, jadi UI bisa
+  berganti tujuan tanpa memanggil AI lagi.
+- `aspects`: nilai 0–100 dari AI untuk aspek yang punya bukti.
+- `evidence`: kelengkapan bukti, 0–100. Skor dasar dikalikan
+  `(40 + 0,6 × evidence) / 100`. Di bawah 40, `provisional` bernilai `true`.
+- `confidence`: `rendah`, `sedang`, atau `tinggi`.
+- `arc`: alur cerita. `promise` adalah kutipan janji pembuka. `body` berisi
+  `menepati`, `sebagian`, atau `meleset`; `cta` berisi `nyambung`, `lemah`, atau
+  `lepas`. `issues` memuat paling banyak 3 masalah yang kutipannya ditemukan di
+  draf, dan menurunkan aspek `cerita`.
+- `conflicts`: produk atau fakta yang bertentangan menurut ucapan atau teks layar
+  (`title`, `segment_a`, `quote_a`, `segment_b`, `quote_b`). Skor dasarnya
+  dibatasi 50.
+- `warnings`: hal yang perlu dicek, misalnya klip mirip atau bukti yang kurang.
+- `variations`: kelompok draf yang hanya berbeda di satu bagian (`hook`, `body`,
+  atau `cta`) untuk uji A/B.
+- Nomor potongan pada `review_segment`, `joins[].after`, `segment`, dan
+  `segment_a`/`segment_b` dihitung dari 1.
+
+| Status | Pesan |
+|---|---|
+| 400 | `Pilih 1–16 draf tersimpan.` / `Tujuan konten tidak dikenal.` |
+| 400 | `Bahan penilaian terlalu panjang. Pilih lebih sedikit draf atau pendekkan rentangnya.` |
+| 409 | `Ranking draf proyek ini masih berjalan.` / `Penilaian dibatalkan.` |
+| 409 | `Analisis visual klip pada draf ini masih berjalan. Nilai lagi setelah selesai.` |
+| 409 | `Bahan draf berubah selama penilaian. Periksa lalu nilai ulang.` |
+| 502 | `Jawaban AI belum valid. Ranking tidak diterapkan.` / `Layanan AI belum berhasil menilai draf. Coba lagi nanti.` |
+| 503 | `Model AI belum tersedia.` |
+| 504 | `Waktu penilaian habis. Coba lebih sedikit draf.` |
+
+### `GET /api/projects/{id}/drafts/rank`
+Hasil penilaian terakhir dengan bentuk yang sama, tanpa memanggil AI. `running`
+bernilai `true` bila penilaian masih berjalan. `ranks`, `drafts`, `clip_ids`,
+`goals`, dan `variations` bernilai `null` bila penilaian masih berjalan, belum
+pernah ada penilaian, draf atau bahannya sudah berubah, atau hasil tersimpannya
+sudah tidak ada. Pada hasil yang berhasil, termasuk dari `POST`, `variations` bisa
+tetap `null` bila tidak ada kelompok draf untuk uji A/B.
+
+### `DELETE /api/projects/{id}/drafts/rank`
+Membatalkan penilaian yang sedang berjalan dan menunggu sampai berhenti. `204`
+
+### `POST /api/projects/{id}/drafts/{draft}/render`
+Mengantrekan ekspor satu revisi draf. Body: `{ "revision": 3, "subtitles": true }`.
+
+`200` → `{ "label": "D42-v3-T1a2b3c4d5e6f", "queued": true }`. Tanpa subtitle,
+labelnya `D42-v3`. `queued` bernilai `false` bila ekspor yang sama persis (revisi,
+pilihan subtitle, dan isi subtitle) sudah selesai, sedang dirender, atau masih
+antre. Pilihan subtitle lain atau transkrip yang sudah berubah membuat output
+baru, dan ekspor yang gagal diantrikan ulang.
+
+`400` → `Periksa revisi dan pengaturan subtitle.` bila revisinya tidak diisi atau
+subtitle diminta saat STT tidak aktif. `409` →
+`Transkrip belum siap. Tunggu transkrip selesai atau ekspor tanpa subtitle.`
+
+Hasilnya muncul sebagai [Output](#output) biasa. Draf lain, klip, dan output
+kombinasi tidak berubah.
+
 ## Asisten AI
 
 Asisten AI adalah panel obrolan per proyek. Model membaca data proyek lewat
-alat baca (klip, transkrip, penilaian sambungan, kombinasi, video), lalu
+alat baca (klip, transkrip, penilaian sambungan, kombinasi, draf, video), lalu
 **mengusulkan** aksi (potong klip, buang tepi hitam/beku, atur volume, edit
-atau ulangi transkrip, susun atau render kombinasi, tandai video). Usulan
-tidak pernah dijalankan sebelum pengguna menekan **Jalankan**.
+atau ulangi transkrip, susun satu draf, susun 2–3 alternatif draf, beri efek pada
+salinan draf, susun atau render kombinasi, tandai video). Usulan tidak pernah
+dijalankan sebelum pengguna menekan **Jalankan**. Menyetujui usulan draf hanya
+menyimpan drafnya.
+
+**Tinjauan mandiri.** Sebelum usulan susun draf atau alternatif draf tampil,
+server memeriksa potongan di tengah ucapan, lalu meminta AI menilai alur cerita
+dan gambar sambungannya. Bila ada temuan, usulan ditahan sekali dan asisten
+diminta memperbaikinya. Temuan yang tersisa ditulis di `peringatan`; catatan bahwa
+tinjauan AI tidak tersedia, dilewati, atau gambar sambungannya belum diperiksa
+ditulis di akhir `rincian`. Usulan efek pada salinan draf tidak ditinjau.
 
 Asisten aktif bila `RANGKAI_AI_BASE_URL` dan `RANGKAI_LLM_MODEL` diisi
 (`assistant_enabled` di [`GET /api/health`](#get-apihealth)). Saat tidak
@@ -995,7 +1262,7 @@ pemeriksaan Host (lihat bagian atas).
 | `percakapan` | `{ "conversation_id": 4 }`: percakapan baru dimulai (`run_id` null) |
 | `pesan` | `{ "message_id": 201, "run_id": 41, "teks": "..." }`: pesan pengguna |
 | `run` | `{ "run": Giliran, "fase": "berpikir" \| "alat" \| "menunggu" \| "antre" \| "" }` |
-| `aktivitas` | `{ "step_id": "call_1", "tool": "...", "label": "...", "status": "berjalan" \| "selesai" \| "gagal" \| "menunggu_persetujuan", "args": {...}, "ringkasan": "...", "ms": 840 }` |
+| `aktivitas` | `{ "step_id": "call_1", "tool": "...", "label": "...", "status": "berjalan" \| "selesai" \| "gagal" \| "menunggu_persetujuan" \| "dibatalkan" \| "terputus", "args": {...}, "ringkasan": "...", "ms": 840 }` |
 | `narasi` | `{ "message_id": 202, "teks": "..." }`: penjelasan di tengah giliran |
 | `usulan` | `{ "effect": Usulan }`: usulan baru atau status usulan berubah |
 | `jawaban` | `{ "message_id": 205, "teks": "..." }`: jawaban akhir giliran |
@@ -1039,8 +1306,8 @@ memuat ulang `state`.
   yang lebih tua.
 - `langkah`: urutan yang sama dengan event live, jadi UI cukup menambah
   event baru di akhir. Status langkah alat: `berjalan`, `selesai`, `gagal`,
-  `menunggu_persetujuan`, atau `terputus` (giliran berakhir sebelum alatnya
-  selesai).
+  `menunggu_persetujuan`, `dibatalkan` (usulannya ditolak atau dibatalkan), atau
+  `terputus` (giliran berakhir sebelum alatnya selesai).
 - `last_seq`: seq event terakhir yang sudah tercakup di `State`. Buka stream
   dengan `?after=last_seq` supaya tidak ada event yang terlewat atau terulang.
 

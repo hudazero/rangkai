@@ -1,18 +1,19 @@
-# Roadmap penyusunan video oleh AI dan ranking Rangkai
+# Penyusunan video oleh AI dan ranking Rangkai
 
-**Prioritas pertama adalah [Virtual Timeline](virtual-timeline.md).**
-Pengguna perlu bisa menyimpan, memutar, dan merevisi draf tanpa membuat
-MP4 gabungan untuk setiap susunan. AI kemudian memakai timeline yang sama
-untuk merancang cerita, memilih klip, dan menentukan titik potong. Ranking
-membantu pengguna membandingkan draf sebelum memilih video untuk diekspor.
+**Semua fitur P0 dan P1 di dokumen ini sudah berjalan** di atas
+[Virtual Timeline](virtual-timeline.md). Pengguna bisa menyimpan, memutar, dan
+merevisi draf tanpa membuat MP4 gabungan untuk setiap susunan. AI memakai
+timeline yang sama untuk merancang cerita, memilih klip, dan menentukan titik
+potong. Ranking membantu pengguna membandingkan draf sebelum memilih video untuk
+diekspor.
 
-**Target alur utama**
+**Alur draf**
 
 Upload → Normalisasi dan analisis → AI menyusun draf → Validasi → Ranking → Preview dan revisi → Pilih video → Render pilihan
 
-## Kondisi saat ini dan arah pengembangan
+## Dua cara menyusun
 
-Saat ini tombol **Susun kombinasi** menjalankan
+Tombol **Susun kombinasi** menjalankan
 [`POST /api/projects/{id}/arrange`](api.md#post-apiprojectsidarrange).
 Server menandai proyek sudah disusun dan membangunkan worker.
 [`combo.Generate`](../internal/combo/combo.go) membentuk semua kombinasi
@@ -25,29 +26,28 @@ kuat atau cukup bisa diperiksa langsung dengan gambar sambungan.
 
 [`score.Build`](../internal/score/build.go) menggabungkan penilaian dan
 mengurutkan kombinasi berdasarkan status, kecocokan sambungan, skor setelah
-penalti, lalu skor kreatif. AI belum membuat timeline sendiri. Dua kombinasi
-bisa sama-sama mendapat skor 100 karena tidak ditemukan masalah, meski
-kekuatan pembukanya berbeda.
+penalti, lalu skor kreatif. Dua kombinasi bisa sama-sama mendapat skor 100
+karena tidak ditemukan masalah, meski kekuatan pembukanya berbeda.
 
-Target berikutnya adalah menjadikan **Susun dengan AI** sebagai mode utama.
-Pertahankan **Semua kombinasi** sebagai mode alternatif untuk pengguna yang
-ingin menjelajahi seluruh kombinasi klasik. Jika layanan AI tidak tersedia,
-jelaskan kendalanya dan tawarkan mode alternatif secara eksplisit.
+**Susun dengan AI** di panel **Draf video** membuat timeline sendiri lewat
+Asisten, lalu **Ranking draf AI** menilai draf secara utuh dengan skor berbobot.
+Keduanya berdampingan dengan kombinasi klasik dan memerlukan model AI. Tanpa
+model, pengguna tetap bisa menyusun draf sendiri dan memakai **Susun kombinasi**.
 
-## Prioritas pengembangan
+## Fitur yang sudah ada
 
-Bangun timeline, pemutar langsung, dan edit per draf terlebih dahulu.
-Lanjutkan dengan penyusunan oleh AI, ranking, dan ekspor revisi terpilih.
-Bobot dan batas kandidat di bawah merupakan usulan awal.
+Bobot, batas, dan penalti di dokumen ini mengikuti kode di
+[internal/score](../internal/score/drafts.go). Kontrak API-nya ada di
+[docs/api.md](api.md#draf-virtual-timeline).
 
-| Prioritas | Fitur | Hasil yang dituju |
+| Prioritas | Fitur | Hasil |
 | --- | --- | --- |
 | P0 | Virtual Timeline | Setiap draf menyimpan daftar potongan yang merujuk media hasil normalisasi. |
 | P0 | Preview langsung dan edit per draf | Browser memutar klip tanpa membuat MP4 gabungan. Perubahan hanya memengaruhi draf terkait. |
 | P0 | Penyusunan draf oleh AI | AI merancang alur cerita, memilih klip, menyusun beberapa Body bila perlu, dan menentukan titik potong. |
 | P0 | Skor berbobot | Kualitas kreatif ikut menentukan urutan utama. |
 | P0 | Penilaian video utuh | AI memeriksa alur Hook, Body, dan CTA sebagai satu cerita. |
-| P0 | Ranking bertahap | Pemeriksaan AI yang lebih mahal hanya untuk kandidat teratas. |
+| P0 | Ranking bertahap | Pemeriksaan gambar sambungan bersifat opsional dan hanya untuk draf teratas. |
 | P0 | Penanganan masalah fatal | Konflik produk atau fakta yang terbukti menghalangi rekomendasi. |
 | P0 | Ekspor revisi pilihan | FFmpeg memakai urutan dan potongan dari revisi yang ditinjau dan dipilih pengguna. |
 | P1 | Mode tujuan konten | Pengguna bisa memilih aspek yang diprioritaskan. |
@@ -83,8 +83,9 @@ B5 di satu draf harus mempertahankan B5 di draf lain dan file sumbernya.
 
 ## P0 · Validasi, preview, dan render draf
 
-- **Draf menyimpan keputusan editorial.** Simpan konsep, alasan, dan daftar
-  segmen berurutan. Setiap segmen merujuk ID klip, revisi media, waktu masuk,
+- **Draf menyimpan keputusan editorial.** Draf memuat nama, nomor revisi, dan
+  daftar segmen berurutan. Alasan AI hanya tampil di kartu usulan Asisten.
+  Setiap segmen merujuk ID klip, revisi media, waktu masuk,
   dan waktu keluar. Hitung durasi dari rentang yang dipakai. Bedakan draf
   dengan urutan atau rentang berbeda walaupun ID klipnya sama.
 - **Server memvalidasi usulan.** Pastikan semua klip milik proyek, siap,
@@ -95,7 +96,7 @@ B5 di satu draf harus mempertahankan B5 di draf lain dan file sumbernya.
   karena fungsi itu mengubah klip bersama dan dapat mengantrekan render ulang
   output lama. Simpan perubahan draf tanpa mengubah media sumber.
 - **Preview dan render membaca revisi draf yang sama.** Browser memutar
-  rentang media normalisasi atau proxy sesuai [Virtual Timeline](virtual-timeline.md).
+  rentang media hasil normalisasi sesuai [Virtual Timeline](virtual-timeline.md).
   Saat ekspor, FFmpeg mengambil rentang yang sama dari media normalisasi
   berkualitas penuh. Waktu subtitle mengikuti potongan dan posisi segmen.
 - **Pengguna memilih hasil.** Penyusunan, penilaian, dan preview tidak
@@ -103,13 +104,13 @@ B5 di satu draf harus mempertahankan B5 di draf lain dan file sumbernya.
   batalkan pilihan terkait dan minta pengguna memeriksa preview terbaru.
   Render hanya revisi yang dipilih melalui **Render pilihan**.
 
-Kunci kombinasi klasik hanya mewakili satu klip per bagian. Dukungan untuk
-beberapa Body dan rentang per draf memerlukan perubahan penyimpanan, preview,
-serta render. Pertahankan akses ke kombinasi dan output proyek lama.
+Kunci kombinasi klasik hanya mewakili satu klip per bagian. Karena itu draf
+disimpan dan dirender terpisah dari kombinasi. Pertahankan akses ke kombinasi
+dan output proyek lama.
 
 ## P0 · Skor berbobot
 
-Bobot awal untuk mode **Balanced** berjumlah 100%.
+Bobot untuk mode **Balanced** berjumlah 100%.
 
 | Aspek | Bobot | Pertanyaan penilaian |
 | --- | ---: | --- |
@@ -127,23 +128,31 @@ Setiap aspek memakai skala 0–100. Skor dasar dihitung dengan
 
 - Jika suatu aspek tidak berlaku, keluarkan bobotnya. Misalnya, video tanpa
   ucapan tidak memerlukan pemeriksaan waktu penyebutan produk.
-- Jika bukti yang diperlukan belum tersedia, tandai penilaian sebagai
-  sementara dan tampilkan bagian yang belum diperiksa.
+- Skor akhir adalah skor dasar × `(40 + 0,6 × bukti) / 100`. `bukti` adalah
+  persentase kelengkapan bukti, jadi draf yang bahannya belum lengkap dinilai
+  lebih rendah daripada draf serupa yang buktinya utuh.
+- Jika kelengkapan bukti di bawah 40%, skor ditandai **(sementara)**, aspek yang
+  belum dinilai diisi perkiraan lokal, dan draf ditempatkan setelah draf yang
+  buktinya lebih lengkap.
 - Potensi retensi merupakan perkiraan dari isi video.
 
 ## P0 · Penilaian video utuh dan penghematan token
 
-1. Mulai dari draf valid yang disusun AI. Mode utama bisa langsung menilai
-   draf tersebut tanpa membuat seluruh kombinasi Hook × Body × CTA.
-2. Pisahkan draf dengan masalah fatal yang sudah terbukti. Hitung skor awal
-   dari bukti pada rentang yang dipakai. Abaikan ucapan dan gambar yang
-   terpotong dari draf.
-3. **Top 20** — AI meninjau setiap cerita secara utuh, termasuk sambungan
-   Body ke Body, pengulangan, janji Hook, dan relevansi CTA.
-4. **Top 5** — Periksa gambar di titik potong yang masih meragukan. Gunakan
-   kembali hasil pemeriksaan bila revisi klip dan batas sambungannya sama.
-5. Perbarui skor dan tampilkan urutan akhir beserta alasan dan preview.
-   Jika kandidat lebih sedikit dari batas tahap, periksa yang tersedia.
+1. Pengguna memilih draf yang akan dinilai, paling banyak 16 sekaligus. Draf
+   dinilai langsung tanpa membuat seluruh kombinasi Hook × Body × CTA.
+2. Skor lokal dihitung dari peran segmen pembuka dan penutup, adanya Body, tepi
+   hitam atau beku, rentang berulang, durasi, dan nilai kreatif klip asal. Skor
+   ini hanya mengisi aspek yang belum dinilai saat bukti di bawah 40%. Bahan untuk
+   AI dibatasi pada ucapan dan gambar di rentang yang dipakai. Jika rentang itu
+   tidak punya deskripsi gambar, ringkasan visual klip asal dikirim sebagai
+   petunjuk lemah.
+3. AI meninjau setiap cerita secara utuh, termasuk sambungan Body ke Body,
+   pengulangan, janji Hook, dan relevansi CTA.
+4. Jika **Cek gambar sambungan** dicentang, gambar di titik potong diperiksa
+   untuk maksimal lima draf teratas tanpa konflik. Batasnya 12 sambungan, dan
+   dua per klip asal. Hasil pemeriksaan dipakai lagi bila revisi klip dan batas
+   sambungannya sama.
+5. Skor diperbarui, lalu urutan akhir tampil beserta alasan dan preview.
 
 Contoh kasus yang perlu terdeteksi adalah Hook menjanjikan tiga manfaat,
 Body hanya membahas satu, lalu CTA langsung mengajak membeli. Masing-masing
@@ -151,35 +160,42 @@ sambungan bisa terasa lancar, tetapi janji pembuka belum terpenuhi.
 
 ## P0 · Masalah fatal dan penalti
 
-| Temuan yang didukung bukti | Perlakuan yang diusulkan |
-| --- | --- |
-| Produk berbeda tanpa penjelasan | Tidak direkomendasikan |
-| Harga atau klaim saling bertentangan | Tidak direkomendasikan |
-| Janji pembuka tidak terjawab | −25 poin |
-| Kalimat terpotong | −20 poin |
-| Perubahan visual yang mengganggu | −15 poin |
-| Informasi berulang | −10 poin |
-| Jeda terlalu panjang | −5 poin |
+Masalah cerita membatasi nilai aspek **Kesinambungan cerita** ke
+`100 − jumlah penalti`, bukan mengurangi skor akhir secara langsung.
 
-Hitung satu temuan hanya sekali. Jika dampaknya sudah masuk ke nilai aspek,
-jangan kurangi skor lagi untuk alasan yang sama. Batasi skor akhir pada
-0–100. Kombinasi yang tidak direkomendasikan tetap bisa diperiksa manual.
-Jika bukti belum cukup, gunakan status **Cek dulu**.
+| Temuan yang didukung kutipan | Penalti | Perlakuan |
+| --- | ---: | --- |
+| Produk berbeda | 100 | Skor dasar paling tinggi 50 dan **Tidak direkomendasikan** |
+| Fakta bertentangan | 100 | Skor dasar paling tinggi 50 dan **Tidak direkomendasikan** |
+| Merujuk hal yang belum disebut | 45 | Membatasi nilai cerita |
+| Janji atau pertanyaan belum dijawab | 35 | Membatasi nilai cerita |
+| CTA tidak terhubung dengan isi | 35 | Membatasi nilai cerita |
+| Pembukaan dobel | 25 | Membatasi nilai cerita |
+| Sudah menutup sebelum selesai | 25 | Membatasi nilai cerita |
+| Kalimat diulang | 25 | Membatasi nilai cerita |
+
+Temuan yang hanya didukung deskripsi gambar berpenalti paling besar 25 dan tidak
+membuat draf ditandai **Tidak direkomendasikan**. Setiap jenis temuan dihitung
+sekali, dan paling banyak tiga temuan yang dipakai per draf. Draf yang tidak
+direkomendasikan berada di urutan bawah, tetapi tetap bisa diperiksa dan dirender.
+Peringatan yang tidak mengubah urutan ditampilkan sebagai **Cek dulu**.
 
 ## P1 · Mode tujuan konten
 
-| Mode | Aspek yang diutamakan |
+Mode hanya mengubah bobot aspek. AI menilai aspek yang sama untuk semua mode.
+
+| Mode | Bobot terbesar |
 | --- | --- |
-| Balanced | Keseimbangan semua aspek sesuai bobot awal |
-| Viral | Hook, kejutan, dan potensi retensi |
-| Sales | Kejelasan manfaat produk, demonstrasi, dan CTA |
-| UGC | Kesan alami, ekspresi, dan kredibilitas penyampaian |
-| Storytelling | Alur cerita, perkembangan emosi, dan penyelesaian |
-| Product Showcase | Detail produk, komposisi, dan kejelasan visual |
+| Balanced | Sesuai bobot awal di atas |
+| Viral | Hook 30% dan retensi 30% |
+| Sales | Pesan 25%, alur cerita 15%, dan CTA 15% |
+| UGC | Alur cerita 20%, pesan 20%, hook 15%, dan retensi 15% |
+| Storytelling | Alur cerita 40% dan retensi 15% |
+| Product Showcase | Visual 30%, pesan 20%, dan sinkronisasi 20% |
 
 ## P1 · Hasil ranking dan preview
 
-**Top Ranking** menampilkan draf dengan skor tertinggi. Setiap hasil memuat
+**Ranking draf AI** menampilkan draf dengan skor tertinggi. Setiap hasil memuat
 konsep, urutan klip, potongan, durasi, skor total, rincian per aspek, alasan
 utama, dan penanda waktu yang bisa diputar untuk memeriksa masalah. Tampilkan
 tingkat keyakinan secara terpisah berdasarkan kelengkapan dan konsistensi bukti.
@@ -188,5 +204,6 @@ tingkat keyakinan secara terpisah berdasarkan kelengkapan dan konsistensi bukti.
 Body, atau CTA. Untuk menguji dua pembuka, misalnya, bandingkan H1–B3–C2
 dengan H4–B3–C2 agar Body dan CTA tetap sama.
 
-Kedua daftar menggunakan alur yang sama. Pengguna membuka preview, memeriksa
-sambungan, mencentang video yang diinginkan, lalu menekan **Render pilihan**.
+Di kedua daftar, **Buka draf** membuka preview untuk memeriksa sambungan. Centang
+video yang diinginkan di daftar peringkat, lalu tekan **Render pilihan**. Best
+Variations tidak punya kotak centang.
