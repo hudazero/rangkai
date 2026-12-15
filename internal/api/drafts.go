@@ -69,12 +69,20 @@ func (s *server) handleRankDrafts(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Drafts      []store.DraftRef `json:"drafts"`
 		CheckVisual bool             `json:"check_visual"`
+		Goal        string           `json:"goal"`
 	}
 	if !s.decodeJSON(w, r, &req) {
 		return
 	}
 	if len(req.Drafts) == 0 || len(req.Drafts) > ai.MaxRankCandidates {
 		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("Pilih 1–%d draf tersimpan.", ai.MaxRankCandidates))
+		return
+	}
+	if req.Goal == "" {
+		req.Goal = score.DefaultGoal
+	}
+	if score.DraftGoals[req.Goal] == nil {
+		s.writeError(w, http.StatusBadRequest, "Tujuan konten tidak dikenal.")
 		return
 	}
 	if !s.LLMEnabled || s.DraftRanker == nil {
@@ -103,7 +111,7 @@ func (s *server) handleRankDrafts(w http.ResponseWriter, r *http.Request) {
 		s.writeDraftError(w, err)
 		return
 	}
-	ranks, err := score.RankDrafts(ctx, s.DraftRanker, drafts, clips, p.FPS, s.ScoreVersion)
+	ranks, err := score.RankDrafts(ctx, s.DraftRanker, drafts, clips, p.FPS, s.ScoreVersion, req.Goal)
 	switch {
 	case ctx.Err() != nil:
 		if r.Context().Err() == nil {
@@ -157,7 +165,7 @@ func (s *server) handleRankDrafts(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			for i := range ranks {
-				ranks[i].Warnings = append(ranks[i].Warnings, "Model tidak mendukung pemeriksaan gambar")
+				ranks[i].Warn("Model tidak mendukung pemeriksaan gambar")
 			}
 		}
 	}
@@ -165,7 +173,12 @@ func (s *server) handleRankDrafts(w http.ResponseWriter, r *http.Request) {
 	for i, c := range clips {
 		ids[i] = c.ID
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"ranks": ranks, "clip_ids": ids})
+	variations, err := score.DraftVariations(drafts, clips)
+	if err != nil {
+		s.writeDraftError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"ranks": ranks, "clip_ids": ids, "goals": score.DraftGoals, "variations": variations})
 }
 
 func (s *server) handleGetDraft(w http.ResponseWriter, r *http.Request) {

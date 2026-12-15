@@ -1,0 +1,71 @@
+.suggest { display: grid; gap: .9rem; }
+.suggest h2 { margin: 0; }
+.suggest h3 { font-size: .95rem; margin: 0 0 .15rem; }
+.suggest p { margin: 0; }
+.suggest-part { display: grid; gap: .4rem; }
+.suggest-note.warn { color: var(--warn); }
+.suggest-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .5rem 1rem; }
+.suggest-foot p { margin-right: auto; }
+.suggest button.more { margin-top: .25rem; }
+
+.slot-list { display: grid; gap: .35rem; }
+.slot-row {
+  display: grid;
+  grid-template-columns: 3.6em 1fr;
+  align-items: start;
+  gap: .25rem .5rem;
+  padding: .4rem .5rem;
+  border-radius: 8px;
+  background: var(--bg);
+}
+.slot-from { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; line-height: 1.7; }
+.slot-items { display: flex; flex-wrap: wrap; gap: .3rem; min-width: 0; }
+.slot-items:empty { display: none; }
+.slot-note { grid-column: 2; line-height: 1.7; }
+.slot-item {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: .85rem;
+  min-width: 0;
+}
+.slot-item summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .1rem .4rem;
+  padding: .1rem .5rem;
+  cursor: pointer;
+  list-style: none;
+}
+.slot-item summary::-webkit-details-marker { display: none; }
+.slot-item[open] { flex-basis: 100%; border-color: var(--muted); }
+.slot-detail { display: grid; gap: .15rem; padding: .1rem .5rem .4rem; overflow-wrap: anywhere; }
+.nilai-kuat { color: var(--ok); font-weight: 600; }
+.nilai-cukup { color: var(--muted); }
+.nilai-lemah { color: var(--danger); font-weight: 600; }
+.nilai-tak { color: var(--muted); font-style: italic; }
+
+.top-list { display: grid; gap: .25rem; }
+.top-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .3rem .6rem;
+  padding: .35rem .6rem;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+.top-row:hover { border-color: var(--border); }
+.top-row input { width: auto; margin: 0; accent-color: var(--accent); }
+.top-row strong { font-variant-numeric: tabular-nums; min-width: 6.5em; }
+.top-row .top-out { margin-left: auto; }
+.top-row.is-playing { border-color: var(--accent); }
+
+/* Sebelum disusun: jumlah kombinasi dan tombol Susun. */
+.suggest-body { display: grid; gap: .9rem; }
+.arrange { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem 1rem; }
+.arrange > div { display: grid; gap: .15rem; }
+.queue-line { margin: 0 0 .75rem; color: var(--muted); font-variant-numeric: tabular-nums; }

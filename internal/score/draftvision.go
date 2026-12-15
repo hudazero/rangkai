@@ -76,7 +76,7 @@ func planJoins(drafts []store.Draft, ranks []DraftRank, path func(int64) string)
 	var candidates [][]joinTarget
 	for i, r := range ranks {
 		n := len(byID[r.ID]) - 1
-		if n < 1 {
+		if n < 1 || len(r.Conflicts) > 0 {
 			continue
 		}
 		if len(candidates) == maxVisualDrafts {
@@ -142,7 +142,7 @@ func (r *DraftRank) applyVisualReview(failure string) {
 		if failure == "" {
 			failure = "Sebagian sambungan tidak diperiksa karena batas sampel atau transisi bertumpuk"
 		}
-		r.Warnings = append(r.Warnings, failure)
+		r.Warn(failure)
 	}
 	if checked == 0 || r.Score == nil {
 		return
@@ -191,5 +191,5 @@ func ReviewDraftJoins(ctx context.Context, reviewer JoinReviewer, tools media.To
 	for i := range ranks {
 		ranks[i].applyVisualReview(failure)
 	}
-	slices.SortStableFunc(ranks, func(a, b DraftRank) int { return descNil(a.Score, b.Score) })
+	sortDraftRanks(ranks)
 }

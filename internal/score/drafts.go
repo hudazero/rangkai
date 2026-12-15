@@ -32,6 +32,13 @@ type DraftRank struct {
 	Reason        string         `json:"reason"`
 	Review        int            `json:"review_segment,omitempty"`
 	Warnings      []string       `json:"warnings,omitempty"`
+
+	Scores     map[string]int  `json:"scores,omitempty"`
+	Confidence string          `json:"confidence,omitempty"`
+	Conflicts  []DraftConflict `json:"conflicts,omitempty"`
+	Parts      []DraftPart     `json:"parts"`
+	Duration   float64         `json:"duration_sec"`
+	goal       string
 }
 
 type timedText struct {
@@ -145,11 +152,9 @@ func sceneEvidence(seg store.DraftSegment, at, fps int, c store.Clip, visual fun
 	return s
 }
 
-var draftWeights = map[string]int{"hook": 20, "cerita": 20, "visual": 15, "retensi": 15, "pesan": 10, "sinkron": 10, "cta": 5, "potongan": 5}
-
 func (r *DraftRank) grade(g ai.DraftGrade, scenes []draftScene) error {
 	r.Reason = rankReason(g.Reason)
-	if r.Reason == "" || len(g.Aspects) != len(draftWeights) || g.Review < 0 || g.Review > len(scenes) {
+	if r.Reason == "" || len(g.Aspects) != len(DraftGoals[DefaultGoal]) || g.Review < 0 || g.Review > len(scenes) {
 		return ai.ErrBadAnswer
 	}
 	if g.Review != 0 {
@@ -178,7 +183,7 @@ func (r *DraftRank) grade(g ai.DraftGrade, scenes []draftScene) error {
 		"hook":     !scenes[0].hasEvidence(),
 	}
 	for k, v := range g.Aspects {
-		_, ok := draftWeights[k]
+		_, ok := DraftGoals[DefaultGoal][k]
 		if !ok || v != nil && (*v < 0 || *v > 100) {
 			return ai.ErrBadAnswer
 		}
@@ -187,27 +192,34 @@ func (r *DraftRank) grade(g ai.DraftGrade, scenes []draftScene) error {
 		}
 		r.Aspects[k] = *v
 	}
+	r.Conflicts = checkConflicts(g.Conflicts, scenes)
 	r.calculateScore()
 	return nil
 }
 
 func (r *DraftRank) calculateScore() {
-	sum, weight := 0, 0
-	for k, v := range r.Aspects {
-		sum += v * draftWeights[k]
-		weight += draftWeights[k]
+	if len(r.Aspects) == 0 {
+		return
 	}
-	if weight > 0 {
-		n := (sum + weight/2) / weight
-		r.Score = &n
+	r.Scores = make(map[string]int, len(DraftGoals))
+	for goal, weights := range DraftGoals {
+		sum, weight := 0, 0
+		for k, v := range r.Aspects {
+			sum += v * weights[k]
+			weight += weights[k]
+		}
+		r.Scores[goal] = (sum + weight/2) / weight
 	}
+	n := r.Scores[r.goal]
+	r.Score = &n
+	r.updateConfidence()
 }
 
 func (s draftScene) hasEvidence() bool {
 	return len(s.Speech)+len(s.Images)+len(s.Titles) > 0
 }
 
-func RankDrafts(ctx context.Context, ranker DraftRanker, drafts []store.Draft, clips []store.Clip, fps int, version string) ([]DraftRank, error) {
+func RankDrafts(ctx context.Context, ranker DraftRanker, drafts []store.Draft, clips []store.Clip, fps int, version, goal string) ([]DraftRank, error) {
 	byID := make(map[int64]store.Clip, len(clips))
 	for _, c := range clips {
 		byID[c.ID] = c
@@ -235,6 +247,8 @@ func RankDrafts(ctx context.Context, ranker DraftRanker, drafts []store.Draft, c
 		}
 		r := &results[i]
 		r.DraftRef = store.DraftRef{ID: d.ID, Revision: d.Revision}
+		r.goal = goal
+		r.Parts, r.Duration = draftParts(d, fps)
 		story := draftStory{Index: i + 1}
 		at := 0
 		missingSpeech, missingVisual, partial, hasData := false, false, false, false
@@ -301,6 +315,6 @@ func RankDrafts(ctx context.Context, ranker DraftRanker, drafts []store.Draft, c
 			return nil, err
 		}
 	}
-	slices.SortStableFunc(results, func(a, b DraftRank) int { return descNil(a.Score, b.Score) })
+	sortDraftRanks(results)
 	return results, nil
 }
