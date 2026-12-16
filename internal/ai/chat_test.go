@@ -569,3 +569,312 @@ func TestMessageText(t *testing.T) {
 		}
 	}
 }
+
+func TestChatVisionPlainFallback(t *testing.T) {
+	t.Run("422 gambar dicoba ulang mode plain", func(t *testing.T) {
+		var sawFormats []bool
+		c := newLLMTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode body: %v", err)
+			}
+			_, hasFormat := body["response_format"]
+			sawFormats = append(sawFormats, hasFormat)
+			if len(sawFormats) == 1 {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				io.WriteString(w, `{"error":{"message":"unprocessable multimodal payload"}}`)
+				return
+			}
+			if _, hasTemp := body["temperature"]; hasTemp {
+				t.Errorf("permintaan plain masih membawa temperature")
+			}
+			io.WriteString(w, `{"choices":[{"message":{"content":"{\"ok\":true}"}}]}`)
+		})
+
+		got, err := c.chatVisionJSON(context.Background(), []chatMessage{
+			{Role: "system", Content: "uji"},
+			{Role: "user", Content: "lihat", Image: "data:image/jpeg;base64,AQID"},
+		})
+		if err != nil {
+			t.Fatalf("chatVisionJSON err = %v", err)
+		}
+		if got != `{"ok":true}` {
+			t.Errorf("got = %q", got)
+		}
+		if len(sawFormats) != 2 || !sawFormats[0] || sawFormats[1] {
+			t.Errorf("urutan response_format = %v, ingin [true false]", sawFormats)
+		}
+		if !c.plainVisionChat.Load() {
+			t.Errorf("plainVisionChat seharusnya true")
+		}
+	})
+
+	t.Run("plain tetap ditolak menjadi ErrNoVision", func(t *testing.T) {
+		var calls atomic.Int32
+		c := newLLMTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			io.WriteString(w, `{"error":{"message":"vision unsupported"}}`)
+		})
+
+		_, err := c.chatVisionJSON(context.Background(), []chatMessage{
+			{Role: "system", Content: "uji"},
+			{Role: "user", Content: "lihat", Image: "data:image/jpeg;base64,AQID"},
+		})
+		if !errors.Is(err, ErrNoVision) {
+			t.Errorf("err = %v, ingin ErrNoVision", err)
+		}
+		if calls.Load() != 2 {
+			t.Errorf("dipanggil %d kali, ingin 2", calls.Load())
+		}
+	})
+}
+
+func TestNemotronModelTuning(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		if n == 1 {
+			if body["max_tokens"] != float64(4096) {
+				t.Errorf("max_tokens = %v, ingin 4096", body["max_tokens"])
+			}
+			kw, _ := body["chat_template_kwargs"].(map[string]any)
+			if kw == nil || kw["enable_thinking"] != false {
+				t.Errorf("chat_template_kwargs = %v, ingin enable_thinking=false", body["chat_template_kwargs"])
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":{"message":"unsupported response_format"}}`)
+			return
+		}
+		if _, ok := body["max_tokens"]; ok {
+			t.Errorf("mode plain tidak boleh mengirim max_tokens")
+		}
+		if _, ok := body["chat_template_kwargs"]; ok {
+			t.Errorf("mode plain tidak boleh mengirim chat_template_kwargs")
+		}
+		io.WriteString(w, `{"choices":[{"message":{"content":"{\"ok\":true}"}}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New(config.AI{
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   testKey,
+		LLMModel: "nvidia/nemotron-3-ultra-550b-a55b",
+	}, srv.Client())
+	c.backoff = func(int) time.Duration { return time.Millisecond }
+
+	got, err := c.chatJSON(context.Background(), []chatMessage{
+		{Role: "user", Content: "uji"},
+	})
+	if err != nil {
+		t.Fatalf("chatJSON err = %v", err)
+	}
+	if got != `{"ok":true}` || calls.Load() != 2 {
+		t.Errorf("got=%q calls=%d", got, calls.Load())
+	}
+}
+
+func TestDescribeClipVideoAndFallback(t *testing.T) {
+	times := []float64{0.1, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0}
+	t.Run("kirim video_url dan score version", func(t *testing.T) {
+		var sawVideo bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Model    string `json:"model"`
+				Messages []struct {
+					Content any `json:"content"`
+				} `json:"messages"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if body.Model != "nvidia/nemotron-3.5-super-vl-120b-a12b" {
+				t.Errorf("model = %q", body.Model)
+			}
+			if len(body.Messages) > 1 {
+				if parts, ok := body.Messages[1].Content.([]any); ok && len(parts) > 1 {
+					if part, ok := parts[1].(map[string]any); ok && part["type"] == "video_url" {
+						if vu, ok := part["video_url"].(map[string]any); ok {
+							if u, _ := vu["url"].(string); strings.HasPrefix(u, "data:video/mp4;base64,") {
+								sawVideo = true
+							}
+						}
+					}
+				}
+			}
+			io.WriteString(w, chatReply(`{"visual":{"produk":"Kaleng DetoGreen","aksi":"Zoom perlahan ke kaleng","gerakan_kamera":"Zoom in halus","awal":"Tangan memegang kaleng","akhir":"Kaleng diletakkan di meja","nama_produk":["DetoGreen"]}}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		c := New(config.AI{
+			BaseURL:     srv.URL + "/v1",
+			APIKey:      testKey,
+			LLMModel:    "nvidia/nemotron-3-ultra-550b-a55b",
+			VisionModel: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+			VisionMode:  "video",
+		}, srv.Client())
+		c.backoff = func(int) time.Duration { return time.Millisecond }
+
+		if !c.NativeVideoEnabled() {
+			t.Fatal("NativeVideoEnabled seharusnya true")
+		}
+		if sv := c.ScoreVersion(); !strings.HasSuffix(sv, ":video-v2") {
+			t.Fatalf("ScoreVersion = %q, ingin akhiran :video-v2", sv)
+		}
+		if vv := VisionVersion(c.ScoreVersion()); !strings.HasSuffix(vv, ":video-v2") {
+			t.Fatalf("VisionVersion = %q, ingin akhiran :video-v2", vv)
+		}
+		v, err := c.DescribeClipVideo(context.Background(), []byte("ftypmp4"), 4.2, times)
+		if err != nil {
+			t.Fatalf("DescribeClipVideo err = %v", err)
+		}
+		if !sawVideo || v.Product != "Kaleng DetoGreen" || v.Camera != "Zoom in halus" || len(v.Keywords) != 1 || v.Keywords[0] != "DetoGreen" {
+			t.Fatalf("sawVideo=%v visual=%+v", sawVideo, v)
+		}
+
+		autoClient := New(config.AI{BaseURL: "http://x/v1", LLMModel: "m", VisionModel: "nvidia/nemotron-3.5-super-vl-120b-a12b"}, nil)
+		if !autoClient.NativeVideoEnabled() {
+			t.Fatal("super-vl tanpa RANGKAI_VISION_MODE seharusnya default video")
+		}
+		sheetClient := New(config.AI{BaseURL: "http://x/v1", LLMModel: "m", VisionModel: "nvidia/nemotron-3.5-super-vl-120b-a12b", VisionMode: "sheet"}, nil)
+		if sheetClient.NativeVideoEnabled() {
+			t.Fatal("VisionMode=sheet seharusnya mematikan native video")
+		}
+	})
+
+	t.Run("ditolak menjadi ErrNoVideo dan matikan native video", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			io.WriteString(w, `{"error":{"message":"video_url unsupported"}}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		c := New(config.AI{
+			BaseURL:     srv.URL + "/v1",
+			APIKey:      testKey,
+			LLMModel:    "nvidia/nemotron-3-ultra-550b-a55b",
+			VisionModel: "qwen/qwen4-35b-a3b",
+			VisionMode:  "video",
+		}, srv.Client())
+		c.backoff = func(int) time.Duration { return time.Millisecond }
+
+		_, err := c.DescribeClipVideo(context.Background(), []byte("ftypmp4"), 4.2, times)
+		if !errors.Is(err, ErrNoVideo) {
+			t.Fatalf("err = %v, ingin ErrNoVideo", err)
+		}
+		if c.NativeVideoEnabled() {
+			t.Fatal("NativeVideoEnabled seharusnya false setelah ditolak")
+		}
+		if calls.Load() != 2 {
+			t.Errorf("calls = %d, ingin 2", calls.Load())
+		}
+	})
+}
+
+func TestFallbackModelOnOverload(t *testing.T) {
+	t.Run("resolveFallbackModel", func(t *testing.T) {
+		if got := resolveFallbackModel("", "https://integrate.api.nvidia.com/v1", "nvidia/nemotron-3-ultra-550b-a55b"); got != "qwen/qwen4-35b-a3b" {
+			t.Fatalf("nvidia auto fallback = %q", got)
+		}
+		if got := resolveFallbackModel("none", "https://integrate.api.nvidia.com/v1", "nvidia/nemotron-3-ultra-550b-a55b"); got != "" {
+			t.Fatalf("opt-out none = %q, ingin kosong", got)
+		}
+		if got := resolveFallbackModel("custom/model", "http://127.0.0.1:20128/v1", "cx/gpt-6-luna"); got != "custom/model" {
+			t.Fatalf("explicit fallback = %q", got)
+		}
+		if got := resolveFallbackModel("", "http://127.0.0.1:20128/v1", "cx/gpt-6-luna"); got != "" {
+			t.Fatalf("non-nvidia default = %q, ingin kosong", got)
+		}
+	})
+
+	t.Run("503 primary failover ke qwen4 untuk text dan vision", func(t *testing.T) {
+		var mu sync.Mutex
+		var models []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Model string `json:"model"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			mu.Lock()
+			models = append(models, body.Model)
+			mu.Unlock()
+			if body.Model != "qwen/qwen4-35b-a3b" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				io.WriteString(w, `{"error":{"message":"upstream busy"}}`)
+				return
+			}
+			io.WriteString(w, chatReply(`{"ok":true}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		c := New(config.AI{
+			BaseURL:       srv.URL + "/v1",
+			APIKey:        testKey,
+			LLMModel:      "nvidia/nemotron-3-ultra-550b-a55b",
+			VisionModel:   "nvidia/nemotron-3.5-super-vl-120b-a12b",
+			FallbackModel: "qwen/qwen4-35b-a3b",
+		}, srv.Client())
+		c.backoff = func(int) time.Duration { return time.Millisecond }
+
+		got, err := c.chatJSON(context.Background(), []chatMessage{{Role: "user", Content: "uji"}})
+		if err != nil || got != `{"ok":true}` {
+			t.Fatalf("chatJSON got=%q err=%v", got, err)
+		}
+
+		gotV, err := c.chatVisionJSON(context.Background(), []chatMessage{
+			{Role: "system", Content: "uji"},
+			{Role: "user", Content: "lihat", Image: "data:image/jpeg;base64,AQID"},
+		})
+		if err != nil || gotV != `{"ok":true}` {
+			t.Fatalf("chatVisionJSON got=%q err=%v", gotV, err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		wantLen := (maxTries + 1) * 2
+		if len(models) != wantLen {
+			t.Fatalf("models called = %v (len %d), ingin len %d", models, len(models), wantLen)
+		}
+		if models[0] != "nvidia/nemotron-3-ultra-550b-a55b" || models[maxTries] != "qwen/qwen4-35b-a3b" {
+			t.Fatalf("urutan text failover salah: %v", models)
+		}
+		if models[maxTries+1] != "nvidia/nemotron-3.5-super-vl-120b-a12b" || models[wantLen-1] != "qwen/qwen4-35b-a3b" {
+			t.Fatalf("urutan vision failover salah: %v", models)
+		}
+	})
+
+	t.Run("503 pada native video tidak mematikan NativeVideoEnabled permanen", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, `{"error":{"message":"overloaded"}}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		c := New(config.AI{
+			BaseURL:       srv.URL + "/v1",
+			APIKey:        testKey,
+			LLMModel:      "nvidia/nemotron-3-ultra-550b-a55b",
+			VisionModel:   "nvidia/nemotron-3.5-super-vl-120b-a12b",
+			VisionMode:    "video",
+			FallbackModel: "qwen/qwen4-35b-a3b",
+		}, srv.Client())
+		c.backoff = func(int) time.Duration { return time.Millisecond }
+
+		times := []float64{0.1, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0}
+		_, err := c.DescribeClipVideo(context.Background(), []byte("ftypmp4"), 4.2, times)
+		if !errors.Is(err, ErrNoVideo) {
+			t.Fatalf("err = %v, ingin ErrNoVideo", err)
+		}
+		if !c.NativeVideoEnabled() {
+			t.Fatal("503 sementara tidak boleh mematikan NativeVideoEnabled permanen")
+		}
+	})
+}

@@ -376,6 +376,7 @@ func (w *Worker) processClip(ctx context.Context, c store.Clip) {
 			return
 		}
 		log.Warn("klip gagal diproses", "err", err)
+		removeFile(log, w.layout.ClipCard(c.ProjectID, c.ID))
 		if err := w.store.FailClip(ctx, c.ID, media.NormVersion, redactRoot(err.Error(), w.layout.Root)); err != nil {
 			log.Error("gagal menyimpan status klip", "err", err)
 		}
@@ -590,7 +591,10 @@ func (w *Worker) inspectVisual(ctx context.Context, c store.Clip, path string, d
 		return store.ClipVisual{}
 	}
 	if v.HasCard {
-		if err := os.Rename(tmp, card); err != nil {
+		if err := renameRetry(ctx, tmp, card); err != nil {
+			if ctx.Err() != nil {
+				return store.ClipVisual{}
+			}
 			log.Warn("gagal menyimpan kartu visual klip", "err", err)
 			v.HasCard = false
 			msgs = append(msgs, "Kartu visual gagal disimpan: "+err.Error())
@@ -731,6 +735,12 @@ func (w *Worker) backfillClip(ctx context.Context, c store.Clip) {
 	unlock := w.lockClip(c.ID)
 	defer unlock()
 
+	fresh, err := w.store.GetClip(ctx, c.ID)
+	if err != nil || fresh.Status != store.ClipReady || fresh.VisualVersion >= media.VisualVersion {
+		return
+	}
+	c = fresh
+
 	var v store.ClipVisual
 	if _, err := os.Stat(path); err != nil {
 		log.Warn("file klip tidak ditemukan untuk pemeriksaan visual", "err", err)
@@ -744,7 +754,10 @@ func (w *Worker) backfillClip(ctx context.Context, c store.Clip) {
 			return
 		}
 		if v.HasCard {
-			if err := os.Rename(tmp, card); err != nil {
+			if err := renameRetry(ctx, tmp, card); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				log.Warn("gagal menyimpan kartu visual klip", "err", err)
 				v.HasCard = false
 				msgs = append(msgs, "Kartu visual gagal disimpan: "+err.Error())
@@ -888,16 +901,38 @@ func (w *Worker) exportDraft(ctx context.Context, o store.Output, project store.
 		}
 		at += seg.Advance()
 	}
+	var wmText *subtitle.WatermarkText
+	var wmLogo *media.WatermarkLogo
+	if wm := job.Watermark; wm != nil {
+		switch wm.Kind {
+		case "text":
+			if strings.TrimSpace(wm.Text) != "" {
+				wmText = &subtitle.WatermarkText{Text: wm.Text, Position: wm.Pos, Opacity: wm.Opacity}
+			}
+		case "logo":
+			if wm.LogoRev > 0 {
+				logoPath := w.layout.WatermarkLogo(o.ProjectID)
+				if _, statErr := os.Stat(logoPath); statErr == nil {
+					wmLogo = &media.WatermarkLogo{
+						Path:     logoPath,
+						Position: wm.Pos,
+						Opacity:  wm.Opacity,
+						TargetPx: max(48, int(math.Round(float64(min(project.Width, project.Height))*0.14))),
+					}
+				}
+			}
+		}
+	}
 	assPath := ""
-	if len(job.Captions) > 0 || len(titles) > 0 {
+	if len(job.Captions) > 0 || len(titles) > 0 || wmText != nil {
 		assPath = tmp + ".ass"
-		ass := subtitle.TimelineASS(job.Captions, titles, project.FPS, subtitle.StyleFor(project.Width, project.Height))
+		ass := subtitle.TimelineASSWithWatermark(job.Captions, titles, wmText, project.FPS, subtitle.StyleFor(project.Width, project.Height))
 		defer os.Remove(assPath)
 		if err := os.WriteFile(assPath, []byte(ass), 0o600); err != nil {
 			return fmt.Errorf("menulis subtitle draf: %w", err)
 		}
 	}
-	if err := w.tools.RenderTimeline(ctx, parts, project.FPS, assPath, tmp); err != nil {
+	if err := w.tools.RenderTimelineWithWatermark(ctx, parts, project.FPS, assPath, wmLogo, tmp); err != nil {
 		return err
 	}
 	return w.store.CheckDraft(ctx, o.ProjectID, job.Draft)
@@ -948,7 +983,10 @@ func (w *Worker) concatOutput(ctx context.Context, o store.Output) (duration flo
 	if err != nil {
 		return 0, 0, err
 	}
-	if err := os.Rename(tmp, final); err != nil {
+	if err := renameRetry(ctx, tmp, final); err != nil {
+		if ctx.Err() != nil {
+			return 0, 0, ctx.Err()
+		}
 		return 0, 0, fmt.Errorf("menyimpan hasil render: %w", err)
 	}
 	return p.Duration, info.Size(), nil
@@ -1017,6 +1055,9 @@ func (w *Worker) transcriptErrText(err error) string {
 // cocok dengan klip yang dirender), mengirimnya ke server STT, lalu membuang
 // segmen yang kemungkinan halusinasi di bagian tanpa suara.
 func (w *Worker) transcribe(ctx context.Context, c store.Clip) (lang string, segs []subtitle.Segment, err error) {
+	if c.LoudnessLUFS != nil && *c.LoudnessLUFS < -42.0 {
+		return "", []subtitle.Segment{}, nil
+	}
 	audio := w.layout.TranscriptAudio(c.ProjectID, c.ID)
 	defer os.Remove(audio)
 	if err := w.tools.ExtractAudio(ctx, w.layout.Clip(c.ProjectID, c.ID), audio); err != nil {
@@ -1029,10 +1070,13 @@ func (w *Worker) transcribe(ctx context.Context, c store.Clip) (lang string, seg
 	segs = []subtitle.Segment{}
 	for _, s := range t.Segments {
 		text := strings.Join(strings.Fields(s.Text), " ")
-		if text == "" || s.LikelySilence() {
+		if text == "" || s.LikelySilence() || ai.IsWhisperPhantom(t.Language, text, s.NoSpeechProb, s.AvgLogprob, c.LoudnessLUFS) {
 			continue
 		}
 		segs = append(segs, subtitle.Segment{Start: s.Start, End: s.End, Text: text})
+	}
+	if len(segs) == 0 {
+		return "", segs, nil
 	}
 	return t.Language, segs, nil
 }
@@ -1085,9 +1129,11 @@ func (w *Worker) subtitledClip(ctx context.Context, p store.Project, c store.Cli
 	tmp := tempPath(out)
 	defer os.Remove(tmp)
 	if err := w.tools.BurnSubtitles(ctx, plain, assPath, tmp, p.FPS); err != nil {
+		os.Remove(assPath)
 		return "", fmt.Errorf("membakar subtitle klip %s: %w", c.Label, err)
 	}
-	if err := os.Rename(tmp, out); err != nil {
+	if err := renameRetry(ctx, tmp, out); err != nil {
+		os.Remove(assPath)
 		return "", fmt.Errorf("menyimpan klip bersubtitle %s: %w", c.Label, err)
 	}
 
@@ -1152,9 +1198,19 @@ func redactRoot(msg, root string) string {
 		return msg // root adalah "/": tidak ada yang bisa disembunyikan
 	}
 	// Daftar file concat memakai garis miring biasa, jadi ganti kedua bentuk.
-	for _, prefix := range []string{abs, filepath.ToSlash(abs)} {
-		for _, sep := range []string{`\`, "/"} {
-			msg = strings.ReplaceAll(msg, prefix+sep, "")
+	variants := []string{abs}
+	if len(abs) >= 2 && abs[1] == ':' && ((abs[0] >= 'a' && abs[0] <= 'z') || (abs[0] >= 'A' && abs[0] <= 'Z')) {
+		alt := strings.ToUpper(abs[:1]) + abs[1:]
+		if alt == abs {
+			alt = strings.ToLower(abs[:1]) + abs[1:]
+		}
+		variants = append(variants, alt)
+	}
+	for _, v := range variants {
+		for _, prefix := range []string{v, filepath.ToSlash(v)} {
+			for _, sep := range []string{`\`, "/"} {
+				msg = strings.ReplaceAll(msg, prefix+sep, "")
+			}
 		}
 	}
 	return msg

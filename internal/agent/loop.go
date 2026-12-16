@@ -863,10 +863,8 @@ func (t *turn) runCall(snap *snapshot, c store.AgentToolCall, replay bool) (prop
 		t.fail(err)
 		return false, false
 	}
-	if old, ok := pendingClipEdit(effs, prop.Args); ok {
-		return false, done(result{Text: fmt.Sprintf("Sudah ada usulan untuk klip yang sama yang belum selesai: «%s». "+
-			"Usulan kedua pasti gagal karena klipnya berubah begitu usulan pertama dijalankan. Tunggu jawaban pengguna, "+
-			"lalu usulkan lagi setelah hasilnya ada. Memotong awal dan akhir klip cukup satu usulan potong_klip.", old.Title)}, ms)
+	if old, ok := pendingClipEdit(effs, c.Name, prop.Args); ok {
+		return false, done(result{Text: fmt.Sprintf("Sudah ada usulan untuk klip yang sama yang belum selesai: «%s». Tunggu jawaban pengguna, lalu usulkan lagi setelah hasilnya ada.", old.Title)}, ms)
 	}
 	if len(prop.Alike) > 0 {
 		if g.basis != basis && (!t.heldSimilar || t.heldRound == t.rounds) && t.canRevise() {

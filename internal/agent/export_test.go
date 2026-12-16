@@ -23,6 +23,3 @@ func RunToolForTest(ctx context.Context, r *Runner, projectID int64, name, args 
 	}
 	return res.Text, res.OK, nil
 }
-
-// FmtFitForTest memformat kecocokan seperti daftar_kombinasi.
-func FmtFitForTest(v float64) string { return fmtFit(v) }

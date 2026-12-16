@@ -93,7 +93,18 @@ func cameraFilter(c timeline.Camera, frames int, position string) string {
 		left, top, right, top, left, bottom, right, bottom)
 }
 
+type WatermarkLogo struct {
+	Path     string
+	Position string
+	Opacity  int
+	TargetPx int
+}
+
 func (t Tools) RenderTimeline(ctx context.Context, parts []TimelineSegment, fps int, assPath, out string) error {
+	return t.RenderTimelineWithWatermark(ctx, parts, fps, assPath, nil, out)
+}
+
+func (t Tools) RenderTimelineWithWatermark(ctx context.Context, parts []TimelineSegment, fps int, assPath string, wm *WatermarkLogo, out string) error {
 	if fps < 1 || len(parts) == 0 {
 		return fmt.Errorf("timeline kosong atau FPS tidak valid")
 	}
@@ -185,7 +196,40 @@ func (t Tools) RenderTimeline(ctx context.Context, parts []TimelineSegment, fps 
 		}
 		graph.WriteString(",ass=" + name)
 	}
-	graph.WriteString("[v]")
+	if wm == nil {
+		graph.WriteString("[v]")
+	} else {
+		logoAbs, err := filepath.Abs(wm.Path)
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(logoAbs); err != nil {
+			return fmt.Errorf("logo watermark tidak ditemukan: %w", err)
+		}
+		logoIdx := inputs
+		inputs++
+		args = append(args, "-threads", "1", "-i", logoAbs)
+		targetPx := max(32, wm.TargetPx)
+		opacity := wm.Opacity
+		if opacity == 0 {
+			opacity = 75
+		} else {
+			opacity = min(100, max(15, opacity))
+		}
+		alpha := strconv.FormatFloat(float64(opacity)/100.0, 'f', 3, 64)
+		x, y := "main_w*0.96-overlay_w", "main_h*0.035"
+		bottomY := "'if(gt(main_h,main_w),main_h*0.88-overlay_h,main_h*0.965-overlay_h)'"
+		switch wm.Position {
+		case "top-left":
+			x, y = "main_w*0.04", "main_h*0.035"
+		case "bottom-left":
+			x, y = "main_w*0.04", bottomY
+		case "bottom-right":
+			x, y = "main_w*0.96-overlay_w", bottomY
+		}
+		fmt.Fprintf(&graph, "[vbase];[%d:v:0]format=rgba,scale='min(%d,iw)':-1,colorchannelmixer=aa=%s[wm];[vbase][wm]overlay=x=%s:y=%s:eof_action=repeat:repeatlast=1:format=auto,format=yuv420p[v]",
+			logoIdx, targetPx, alpha, x, y)
+	}
 	dst, err := filepath.Abs(out)
 	if err != nil {
 		return err

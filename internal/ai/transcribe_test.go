@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -197,6 +198,164 @@ func TestNewAndDisabled(t *testing.T) {
 	if _, err := c.Transcribe(context.Background(), "x", TranscribeOptions{}); !errors.Is(err, ErrSTTDisabled) {
 		t.Errorf("err = %v", err)
 	}
+	sttOnly := New(config.AI{STTBaseURL: "https://stt.contoh/v1", STTModel: "whisper-large-v3"}, nil)
+	if !sttOnly.STTEnabled() || sttOnly.LLMEnabled() {
+		t.Error("hanya STT yang aktif")
+	}
+}
+
+func TestTranscribeSeparateEndpointAndRedaction(t *testing.T) {
+	audioPath := writeAudio(t)
+
+	t.Run("mengarah ke stt base url dan kirim stt api key", func(t *testing.T) {
+		var llmHits, sttHits atomic.Int32
+		llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			llmHits.Add(1)
+			http.Error(w, "seharusnya tidak dipanggil", http.StatusInternalServerError)
+		}))
+		t.Cleanup(llmSrv.Close)
+
+		sttSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sttHits.Add(1)
+			if r.URL.Path != "/v1/audio/transcriptions" {
+				t.Errorf("path = %s", r.URL.Path)
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer gsk-stt-rahasia" {
+				t.Errorf("Authorization = %q", got)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"text":"halo dunia","duration":1.5,"segments":[{"start":0,"end":1.5,"text":"halo dunia"}]}`)
+		}))
+		t.Cleanup(sttSrv.Close)
+
+		c := New(config.AI{
+			BaseURL:    llmSrv.URL + "/v1",
+			APIKey:     "nvapi-llm-rahasia",
+			LLMModel:   "qwen/qwen4-35b-a3b",
+			STTBaseURL: sttSrv.URL + "/v1",
+			STTAPIKey:  "gsk-stt-rahasia",
+			STTModel:   "whisper-large-v3",
+		}, sttSrv.Client())
+		c.backoff = func(int) time.Duration { return time.Millisecond }
+
+		tr, err := c.Transcribe(context.Background(), audioPath, TranscribeOptions{Language: "id"})
+		if err != nil {
+			t.Fatalf("Transcribe err = %v", err)
+		}
+		if tr.Text != "halo dunia" || sttHits.Load() != 1 || llmHits.Load() != 0 {
+			t.Errorf("tr=%+v sttHits=%d llmHits=%d", tr, sttHits.Load(), llmHits.Load())
+		}
+	})
+
+	t.Run("error stt menyamarkan stt api key dan base path", func(t *testing.T) {
+		sttKey := "gsk-stt-sangat-rahasia"
+		sttSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":{"message":"invalid api key `+sttKey+` at /proxy/stt"}}`)
+		}))
+		t.Cleanup(sttSrv.Close)
+
+		c := New(config.AI{
+			BaseURL:    "http://llm.contoh/v1",
+			APIKey:     "nvapi-llm-rahasia",
+			LLMModel:   "qwen/qwen4-35b-a3b",
+			STTBaseURL: sttSrv.URL + "/proxy/stt/v1",
+			STTAPIKey:  sttKey,
+			STTModel:   "whisper-large-v3",
+		}, sttSrv.Client())
+		c.backoff = func(int) time.Duration { return time.Millisecond }
+
+		_, err := c.Transcribe(context.Background(), audioPath, TranscribeOptions{})
+		if err == nil {
+			t.Fatal("ingin error")
+		}
+		if strings.Contains(err.Error(), sttKey) || strings.Contains(err.Error(), "/proxy/stt") {
+			t.Errorf("error membocorkan rahasia STT: %v", err)
+		}
+		if redacted := c.redactErr(errors.New("gagal " + sttKey)); strings.Contains(redacted.Error(), sttKey) {
+			t.Errorf("redactErr membocorkan rahasia STT: %v", redacted)
+		}
+	})
+}
+
+func TestTranscribeOmniAudioChat(t *testing.T) {
+	wav := make([]byte, 32044)
+	copy(wav, "RIFF")
+	wavPath := filepath.Join(t.TempDir(), "klip.wav")
+	if err := os.WriteFile(wavPath, wav, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("transkrip ucapan omni", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
+				t.Errorf("endpoint = %s %s, ingin POST /v1/chat/completions", r.Method, r.URL.Path)
+			}
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode body: %v", err)
+			}
+			if body["model"] != "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning" {
+				t.Errorf("model = %v", body["model"])
+			}
+			kw, _ := body["chat_template_kwargs"].(map[string]any)
+			if kw == nil || kw["enable_thinking"] != false {
+				t.Errorf("chat_template_kwargs = %v", body["chat_template_kwargs"])
+			}
+			msgs, _ := body["messages"].([]any)
+			msg, _ := msgs[0].(map[string]any)
+			parts, _ := msg["content"].([]any)
+			audioPart, _ := parts[1].(map[string]any)
+			ia, _ := audioPart["input_audio"].(map[string]any)
+			if audioPart["type"] != "input_audio" || ia["format"] != "wav" || ia["data"] == "" {
+				t.Errorf("part audio tidak sesuai: %+v", audioPart)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"choices":[{"message":{"content":"{\"language\":\"Indonesian\",\"text\":\"Minum DetoGreen pagi hari\",\"segments\":[]}"}}]}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		c := New(config.AI{
+			BaseURL:  srv.URL + "/v1",
+			APIKey:   testKey,
+			STTModel: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+		}, srv.Client())
+		c.backoff = func(int) time.Duration { return time.Millisecond }
+
+		tr, err := c.Transcribe(context.Background(), wavPath, TranscribeOptions{})
+		if err != nil {
+			t.Fatalf("Transcribe err = %v", err)
+		}
+		if tr.Language != "id" || tr.Text != "Minum DetoGreen pagi hari" || len(tr.Segments) != 1 {
+			t.Fatalf("tr = %+v", tr)
+		}
+		if tr.Segments[0].Start != 0 || tr.Segments[0].End != 1.0 {
+			t.Errorf("segmen = %+v", tr.Segments[0])
+		}
+	})
+
+	t.Run("hening omni", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"choices":[{"message":{"content":"{\"language\":\"\",\"text\":\"\",\"segments\":[]}"}}]}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		c := New(config.AI{
+			BaseURL:  srv.URL + "/v1",
+			APIKey:   testKey,
+			STTModel: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+		}, srv.Client())
+		c.backoff = func(int) time.Duration { return time.Millisecond }
+
+		tr, err := c.Transcribe(context.Background(), wavPath, TranscribeOptions{})
+		if err != nil {
+			t.Fatalf("Transcribe err = %v", err)
+		}
+		if tr.Text != "" || len(tr.Segments) != 0 {
+			t.Fatalf("tr = %+v, ingin kosong", tr)
+		}
+	})
 }
 
 func TestLikelySilence(t *testing.T) {

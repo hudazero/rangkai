@@ -91,10 +91,12 @@ type toolWireDefFunc struct {
 // response_format; Tools dihilangkan bila kosong supaya model wajib menjawab
 // dengan teks.
 type toolWireRequest struct {
-	Model       string            `json:"model"`
-	Messages    []toolWireMessage `json:"messages"`
-	Tools       []toolWireDef     `json:"tools,omitempty"`
-	Temperature *float64          `json:"temperature,omitempty"`
+	Model              string            `json:"model"`
+	Messages           []toolWireMessage `json:"messages"`
+	Tools              []toolWireDef     `json:"tools,omitempty"`
+	MaxTokens          int               `json:"max_tokens,omitempty"`
+	Temperature        *float64          `json:"temperature,omitempty"`
+	ChatTemplateKwargs map[string]any    `json:"chat_template_kwargs,omitempty"`
 }
 
 // toolWirePart adalah satu part content bergambar.
@@ -146,13 +148,24 @@ func (c *Client) ChatTools(ctx context.Context, msgs []AgentMessage, tools []Too
 		c.plainChat.Store(true)
 		reply, err = c.chatToolsOnce(ctx, req, true)
 	}
+	if err != nil && c.canFallback(ctx, c.llmModel, err) {
+		fbReq := req
+		fbReq.Model = c.fallbackModel
+		fbPlain := c.plainFallbackChat.Load()
+		fbReply, fbErr := c.chatToolsOnce(ctx, fbReq, fbPlain)
+		if fbErr != nil && !fbPlain && rejectsJSONMode(fbErr) {
+			c.plainFallbackChat.Store(true)
+			fbReply, fbErr = c.chatToolsOnce(ctx, fbReq, true)
+		}
+		if fbErr == nil {
+			return fbReply, nil
+		}
+	}
 	if err != nil {
-		var apiErr *APIError
-		if hasImages(msgs) && errors.As(err, &apiErr) {
-			switch apiErr.Status {
-			case http.StatusBadRequest, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
-				err = fmt.Errorf("%w: %s", ErrNoVision, apiErr.Message)
-			}
+		if hasImages(msgs) && rejectsImage(err) {
+			var apiErr *APIError
+			errors.As(err, &apiErr)
+			err = fmt.Errorf("%w: %s", ErrNoVision, apiErr.Message)
 		}
 		return AgentReply{}, c.redactErr(err)
 	}
@@ -164,9 +177,12 @@ func (c *Client) ChatTools(ctx context.Context, msgs []AgentMessage, tools []Too
 func (c *Client) chatToolsOnce(ctx context.Context, req toolWireRequest, plain bool) (AgentReply, error) {
 	if plain {
 		req.Temperature = nil
+		req.MaxTokens = 0
+		req.ChatTemplateKwargs = nil
 	} else {
 		t := agentTemperature
 		req.Temperature = &t
+		req.MaxTokens, req.ChatTemplateKwargs = modelTuning(c.baseURL, req.Model)
 	}
 	body, err := json.Marshal(req)
 	if err != nil {

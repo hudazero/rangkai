@@ -88,7 +88,7 @@ func TestLoadDotEnvErrorsHideValues(t *testing.T) {
 }
 
 func TestLoadAI(t *testing.T) {
-	keys := []string{"RANGKAI_AI_BASE_URL", "RANGKAI_AI_API_KEY", "RANGKAI_LLM_MODEL", "RANGKAI_STT_MODEL"}
+	keys := []string{"RANGKAI_AI_BASE_URL", "RANGKAI_AI_API_KEY", "RANGKAI_LLM_MODEL", "RANGKAI_VISION_MODEL", "RANGKAI_VISION_MODE", "RANGKAI_FALLBACK_MODEL", "RANGKAI_STT_MODEL", "RANGKAI_STT_BASE_URL", "RANGKAI_STT_API_KEY"}
 
 	t.Run("mati tanpa base url", func(t *testing.T) {
 		unsetForTest(t, keys...)
@@ -117,6 +117,27 @@ func TestLoadAI(t *testing.T) {
 		slog.New(slog.NewTextHandler(&log, nil)).Info("AI aktif", "ai", ai)
 		if strings.Contains(log.String(), "rahasia") || !strings.Contains(log.String(), "ai.api_key=ada") {
 			t.Fatalf("log tidak boleh memuat API key: %s", log.String())
+		}
+	})
+
+	t.Run("lengkap dengan vision model", func(t *testing.T) {
+		unsetForTest(t, keys...)
+		t.Setenv("RANGKAI_AI_BASE_URL", " http://127.0.0.1:20128/v1/ ")
+		t.Setenv("RANGKAI_AI_API_KEY", "sk-rahasia-sekali")
+		t.Setenv("RANGKAI_LLM_MODEL", "cx/gpt-6-luna")
+		t.Setenv("RANGKAI_VISION_MODEL", " cx/gpt-6.3-astra ")
+		t.Setenv("RANGKAI_STT_MODEL", "groq/whisper-large-v3")
+		ai, err := loadAI()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ai.VisionModel != "cx/gpt-6.3-astra" {
+			t.Fatalf("VisionModel = %q, ingin %q", ai.VisionModel, "cx/gpt-6.3-astra")
+		}
+		var log strings.Builder
+		slog.New(slog.NewTextHandler(&log, nil)).Info("AI aktif", "ai", ai)
+		if strings.Contains(log.String(), "rahasia") || !strings.Contains(log.String(), "ai.vision=cx/gpt-6.3-astra") || !strings.Contains(log.String(), "ai.api_key=ada") {
+			t.Fatalf("log tidak sesuai: %s", log.String())
 		}
 	})
 
@@ -149,6 +170,114 @@ func TestLoadAI(t *testing.T) {
 		t.Setenv("RANGKAI_AI_BASE_URL", "http://127.0.0.1:20128/v1")
 		if _, err := loadAI(); err == nil {
 			t.Fatal("seharusnya error bila tidak ada model sama sekali")
+		}
+	})
+
+	t.Run("stt terpisah dari llm", func(t *testing.T) {
+		unsetForTest(t, keys...)
+		t.Setenv("RANGKAI_AI_BASE_URL", " https://integrate.api.nvidia.com/v1/ ")
+		t.Setenv("RANGKAI_AI_API_KEY", "nvapi-rahasia-llm")
+		t.Setenv("RANGKAI_LLM_MODEL", "qwen/qwen4-35b-a3b")
+		t.Setenv("RANGKAI_STT_BASE_URL", " https://api.groq.com/openai/v1/ ")
+		t.Setenv("RANGKAI_STT_API_KEY", "gsk-rahasia-stt")
+		t.Setenv("RANGKAI_STT_MODEL", "whisper-large-v3")
+		ai, err := loadAI()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ai.Enabled() || ai.STTBaseURL != "https://api.groq.com/openai/v1" || ai.STTAPIKey != "gsk-rahasia-stt" {
+			t.Fatalf("ai=%+v", ai)
+		}
+		var log strings.Builder
+		slog.New(slog.NewTextHandler(&log, nil)).Info("AI aktif", "ai", ai)
+		if strings.Contains(log.String(), "rahasia") || !strings.Contains(log.String(), "ai.stt_base_url=https://api.groq.com") {
+			t.Fatalf("log tidak sesuai: %s", log.String())
+		}
+	})
+
+	t.Run("hanya stt base url", func(t *testing.T) {
+		unsetForTest(t, keys...)
+		t.Setenv("RANGKAI_STT_BASE_URL", "https://api.groq.com/openai/v1")
+		t.Setenv("RANGKAI_STT_MODEL", "whisper-large-v3")
+		ai, err := loadAI()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ai.Enabled() || ai.BaseURL != "" || ai.STTBaseURL != "https://api.groq.com/openai/v1" {
+			t.Fatalf("ai=%+v", ai)
+		}
+	})
+
+	t.Run("hanya stt base url tanpa model", func(t *testing.T) {
+		unsetForTest(t, keys...)
+		t.Setenv("RANGKAI_STT_BASE_URL", "https://api.groq.com/openai/v1")
+		if _, err := loadAI(); err == nil {
+			t.Fatal("seharusnya error bila hanya RANGKAI_STT_BASE_URL tanpa RANGKAI_STT_MODEL")
+		}
+	})
+
+	t.Run("error stt url tidak membocorkan nilai", func(t *testing.T) {
+		unsetForTest(t, keys...)
+		t.Setenv("RANGKAI_AI_BASE_URL", "https://integrate.api.nvidia.com/v1")
+		t.Setenv("RANGKAI_LLM_MODEL", "qwen/qwen4-35b-a3b")
+		for _, raw := range []string{
+			"ftp://admin:rahasia@stt.contoh.com/v1",
+			"stt.contoh.com/v1?key=rahasia",
+			"http://admin:rahasia@stt.contoh.com:port/v1",
+		} {
+			t.Setenv("RANGKAI_STT_BASE_URL", raw)
+			if _, err := loadAI(); err == nil || strings.Contains(err.Error(), "rahasia") {
+				t.Errorf("%s: err = %v, mau error tanpa nilainya", raw, err)
+			}
+		}
+	})
+
+	t.Run("vision mode video", func(t *testing.T) {
+		unsetForTest(t, keys...)
+		t.Setenv("RANGKAI_AI_BASE_URL", "https://integrate.api.nvidia.com/v1")
+		t.Setenv("RANGKAI_LLM_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")
+		t.Setenv("RANGKAI_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
+		t.Setenv("RANGKAI_VISION_MODE", " VIDEO ")
+		ai, err := loadAI()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ai.VisionMode != "video" {
+			t.Fatalf("VisionMode = %q, ingin video", ai.VisionMode)
+		}
+		var log strings.Builder
+		slog.New(slog.NewTextHandler(&log, nil)).Info("AI aktif", "ai", ai)
+		if !strings.Contains(log.String(), "ai.vision_mode=video") {
+			t.Fatalf("log tidak memuat vision_mode: %s", log.String())
+		}
+	})
+
+	t.Run("vision mode tidak valid", func(t *testing.T) {
+		unsetForTest(t, keys...)
+		t.Setenv("RANGKAI_AI_BASE_URL", "https://integrate.api.nvidia.com/v1")
+		t.Setenv("RANGKAI_LLM_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")
+		t.Setenv("RANGKAI_VISION_MODE", "gif")
+		if _, err := loadAI(); err == nil {
+			t.Fatal("seharusnya error untuk RANGKAI_VISION_MODE tidak valid")
+		}
+	})
+
+	t.Run("fallback model", func(t *testing.T) {
+		unsetForTest(t, keys...)
+		t.Setenv("RANGKAI_AI_BASE_URL", "https://integrate.api.nvidia.com/v1")
+		t.Setenv("RANGKAI_LLM_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")
+		t.Setenv("RANGKAI_FALLBACK_MODEL", " qwen/qwen4-35b-a3b ")
+		ai, err := loadAI()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ai.FallbackModel != "qwen/qwen4-35b-a3b" {
+			t.Fatalf("FallbackModel = %q, ingin qwen/qwen4-35b-a3b", ai.FallbackModel)
+		}
+		var log strings.Builder
+		slog.New(slog.NewTextHandler(&log, nil)).Info("AI aktif", "ai", ai)
+		if !strings.Contains(log.String(), "ai.fallback=qwen/qwen4-35b-a3b") {
+			t.Fatalf("log tidak memuat fallback: %s", log.String())
 		}
 	})
 }

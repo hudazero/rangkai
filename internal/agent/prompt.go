@@ -12,7 +12,7 @@ import (
 
 // PromptVersion hanya dicatat di log awal giliran untuk menelusuri
 // perubahan perilaku; tidak disimpan di database.
-const PromptVersion = "asisten-v10"
+const PromptVersion = "asisten-v11"
 
 const maxSimilarPairs = 20
 
@@ -149,29 +149,6 @@ func transcriptCell(c store.Clip) string {
 	return w
 }
 
-// manualCell menulis potongan manual: "-" bila tidak ada.
-func manualCell(c store.Clip) string {
-	if c.EditStart == nil && c.EditEnd == nil && c.EditGainDB == 0 {
-		return "-"
-	}
-	var parts []string
-	if c.EditStart != nil || c.EditEnd != nil {
-		a, b := "awal", "akhir"
-		if c.EditStart != nil {
-			a = fmtNum(*c.EditStart, 2)
-		}
-		if c.EditEnd != nil {
-			b = fmtNum(*c.EditEnd, 2)
-		}
-		parts = append(parts, a+"-"+b+" dtk")
-	}
-	if c.EditGainDB != 0 {
-		parts = append(parts, fmtDB(c.EditGainDB))
-	}
-	return strings.Join(parts, ", ")
-}
-
-// clipRow menulis satu baris tabel klip <keadaan_proyek>.
 func clipRow(c store.Clip, nameMax int) string {
 	dur, audio, trim := "-", "-", "-"
 	if c.Status == store.ClipReady {
@@ -183,7 +160,7 @@ func clipRow(c store.Clip, nameMax int) string {
 		trim = "awal " + fmtNum(c.TrimStartSec, 2) + " akhir " + fmtNum(c.TrimEndSec, 2)
 	}
 	row := strings.Join([]string{c.Label, fileCell(c, nameMax), wordClip(c.Status), dur, audio,
-		transcriptCell(c), clipFlags(c), trim, manualCell(c)}, " | ")
+		transcriptCell(c), clipFlags(c), trim}, " | ")
 	if c.Status == store.ClipFailed && c.Error != "" {
 		row += " | error: " + wrapData("error "+c.Label, c.Error, 200)
 	}
@@ -227,16 +204,7 @@ func stateText(s *snapshot, nameMax, rows int) string {
 	if s.sttOn {
 		stt = "aktif"
 	}
-	arr := "belum"
-	if s.arranged {
-		arr = "ya"
-	}
-	prog := "-"
-	if s.sum != nil {
-		done, total := progress(s.sum)
-		prog = fmt.Sprintf("%d dari %d", done, total)
-	}
-	fmt.Fprintf(&b, "ai_penilaian: %s | transkrip_otomatis: %s | disusun: %s | kemajuan penilaian: %s\n", aiState, stt, arr, prog)
+	fmt.Fprintf(&b, "ai_penilaian: %s | transkrip_otomatis: %s\n", aiState, stt)
 
 	q := "berjalan"
 	if s.queuePaused != "" {
@@ -264,8 +232,7 @@ func stateText(s *snapshot, nameMax, rows int) string {
 			c++
 		}
 	}
-	live := liveKeys(s.clips)
-	var done, queued, failed, keep, drop, stale int
+	var done, queued, failed int
 	for _, o := range s.outputs {
 		switch o.Status {
 		case store.OutputDone:
@@ -275,30 +242,31 @@ func stateText(s *snapshot, nameMax, rows int) string {
 		case store.OutputFailed:
 			failed++
 		}
-		switch o.Pick {
-		case store.PickKeep:
-			keep++
-		case store.PickDrop:
-			drop++
-		}
-		if o.StaleCombo(live) {
-			stale++
-		}
 	}
-	fmt.Fprintf(&b, "kombinasi: %d (H %d x B %d x C %d) | video: %d (selesai %d, antri %d, gagal %d; simpan %d, buang %d; usang %d)\n",
-		len(s.planned), h, bd, c, len(s.outputs), done, queued, failed, keep, drop, stale)
+	fmt.Fprintf(&b, "bahan siap: H %d, B %d, C %d | draf: %d | video hasil: %d (selesai %d, antri %d, gagal %d)\n",
+		h, bd, c, len(s.drafts), len(s.outputs), done, queued, failed)
 
 	b.WriteString("klip:\n")
 	if len(s.clips) == 0 {
 		b.WriteString("(belum ada klip)\n")
 	} else {
-		b.WriteString("label | nama file | status | durasi | suara | transkrip | tanda | pangkas otomatis | potongan manual\n")
+		b.WriteString("label | nama file | status | durasi | suara | transkrip | tanda | pangkas otomatis\n")
 		for i, cl := range s.clips {
 			if i >= rows {
 				fmt.Fprintf(&b, "... dan %d klip lain (pakai lihat_klip)\n", len(s.clips)-rows)
 				break
 			}
 			b.WriteString(clipRow(cl, nameMax) + "\n")
+		}
+	}
+	if len(s.drafts) > 0 {
+		b.WriteString("draf:\n")
+		limit := min(len(s.drafts), 15)
+		for _, d := range s.drafts[:limit] {
+			fmt.Fprintf(&b, "#%d revisi %d %s\n", d.ID, d.Revision, wrapData("nama draf", d.Name, 80))
+		}
+		if rest := len(s.drafts) - limit; rest > 0 {
+			fmt.Fprintf(&b, "... dan %d draf lain (pakai lihat_draf)\n", rest)
 		}
 	}
 	var dups []string
@@ -328,21 +296,4 @@ func stateText(s *snapshot, nameMax, rows int) string {
 	}
 	b.WriteString("</keadaan_proyek>")
 	return b.String()
-}
-
-// progress adalah rumus ai_progress: total pasangan + slot, selesai yang
-// tidak lagi pending.
-func progress(sum *score.Summary) (done, total int) {
-	total = len(sum.Pairs) + len(sum.Slots)
-	for _, v := range sum.Pairs {
-		if v.State != score.StatePending {
-			done++
-		}
-	}
-	for _, v := range sum.Slots {
-		if v.State != score.StatePending {
-			done++
-		}
-	}
-	return done, total
 }

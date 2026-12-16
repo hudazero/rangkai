@@ -62,6 +62,25 @@ func (s *server) handleOutputFile(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, filename, info.ModTime(), f)
 }
 
+func (s *server) handleDeleteOutput(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.pathID(w, r)
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	o, err := s.Store.GetOutput(ctx, id)
+	if err != nil {
+		s.writeStoreError(w, err, "Output tidak ditemukan.")
+		return
+	}
+	if err := s.Store.DeleteOutput(ctx, id); err != nil {
+		s.writeStoreError(w, err, "Output tidak ditemukan.")
+		return
+	}
+	s.removeFiles(s.Layout.Output(o.ProjectID, o.ID))
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // handleDownloadZip mengirim semua video yang sudah selesai dalam satu ZIP.
 // ZIP ditulis langsung ke response (tanpa file sementara) dan tanpa kompresi,
 // karena video MP4 memang sudah terkompresi. Dengan ?pick=keep hanya video

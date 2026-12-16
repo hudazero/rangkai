@@ -87,8 +87,9 @@ type Deps struct {
 
 type server struct {
 	Deps
-	render       *RenderService
-	draftRanking sync.Map
+	render          *RenderService
+	draftRanking    sync.Map
+	matrixComposing sync.Map
 
 	// Penghitung koneksi SSE asisten (lihat handleAgentStream).
 	sseMu        sync.Mutex
@@ -128,11 +129,17 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/projects", s.handleListProjects)
 	mux.HandleFunc("POST /api/projects", s.handleCreateProject)
 	mux.HandleFunc("GET /api/projects/{id}", s.handleGetProject)
+	mux.HandleFunc("PUT /api/projects/{id}/branding", s.handleUpdateProjectBranding)
+	mux.HandleFunc("POST /api/projects/{id}/watermark/logo", s.handleUploadWatermarkLogo)
+	mux.HandleFunc("GET /api/projects/{id}/watermark/logo", s.handleGetWatermarkLogo)
+	mux.HandleFunc("DELETE /api/projects/{id}/watermark/logo", s.handleDeleteWatermarkLogo)
 	mux.HandleFunc("DELETE /api/projects/{id}", s.handleDeleteProject)
 	mux.HandleFunc("POST /api/projects/{id}/clips", s.handleUploadClips)
 	mux.HandleFunc("GET /api/projects/{id}/clips/{clip}/media", s.handleDraftMedia)
 	mux.HandleFunc("POST /api/projects/{id}/drafts", s.handleSaveDraft)
 	mux.HandleFunc("POST /api/projects/{id}/drafts/analyze", s.handleAnalyzeDrafts)
+	mux.HandleFunc("POST /api/projects/{id}/drafts/compose", s.handleComposeMatrix)
+	mux.HandleFunc("POST /api/projects/{id}/drafts/render-batch", s.handleRenderDraftBatch)
 	mux.HandleFunc("POST /api/projects/{id}/drafts/cuts", s.handleDraftCuts)
 	mux.HandleFunc("POST /api/projects/{id}/drafts/rank", s.handleRankDrafts)
 	mux.HandleFunc("GET /api/projects/{id}/drafts/rank", s.handleLastDraftRank)
@@ -152,6 +159,15 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("PUT /api/clips/{id}/transcript", s.handleEditTranscript)
 	mux.HandleFunc("POST /api/clips/{id}/transcript/retry", s.handleRetryTranscript)
 	mux.HandleFunc("GET /api/outputs/{id}/file", s.handleOutputFile)
+	mux.HandleFunc("DELETE /api/outputs/{id}", s.handleDeleteOutput)
+
+	mux.HandleFunc("GET /api/briefs", s.handleListBriefs)
+	mux.HandleFunc("POST /api/briefs", s.handleCreateBrief)
+	mux.HandleFunc("POST /api/briefs/generate", s.handleGenerateBrief)
+	mux.HandleFunc("GET /api/briefs/{id}", s.handleGetBrief)
+	mux.HandleFunc("PUT /api/briefs/{id}", s.handleUpdateBrief)
+	mux.HandleFunc("DELETE /api/briefs/{id}", s.handleDeleteBrief)
+	mux.HandleFunc("PUT /api/projects/{id}/brief", s.handleSetProjectBrief)
 
 	// Asisten AI (agent.go). POST ikut terlindungi CrossOriginProtection dan
 	// semuanya (termasuk stream SSE) melewati checkHost.

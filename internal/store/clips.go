@@ -475,7 +475,7 @@ func (s *Store) FailClip(ctx context.Context, id int64, normVersion int, msg str
 	}
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE clips SET status = 'failed', error = ?, norm_version = ? WHERE id = ?`, msg, normVersion, id); err != nil {
+		`UPDATE clips SET status = 'failed', error = ?, norm_version = ?, has_card = 0 WHERE id = ?`, msg, normVersion, id); err != nil {
 		return fmt.Errorf("menyimpan status klip: %w", err)
 	}
 	if err := failOutputsOfFailedClips(ctx, tx); err != nil {

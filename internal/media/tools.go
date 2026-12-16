@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -23,9 +24,15 @@ func FindTools(ctx context.Context, ffmpeg, ffprobe string) (Tools, error) {
 	if err != nil {
 		return Tools{}, fmt.Errorf("ffmpeg tidak ditemukan (%q): %w", ffmpeg, err)
 	}
+	if ffmpegPath, err = filepath.Abs(ffmpegPath); err != nil {
+		return Tools{}, fmt.Errorf("ffmpeg path (%q): %w", ffmpeg, err)
+	}
 	ffprobePath, err := exec.LookPath(ffprobe)
 	if err != nil {
 		return Tools{}, fmt.Errorf("ffprobe tidak ditemukan (%q): %w", ffprobe, err)
+	}
+	if ffprobePath, err = filepath.Abs(ffprobePath); err != nil {
+		return Tools{}, fmt.Errorf("ffprobe path (%q): %w", ffprobe, err)
 	}
 
 	out, err := exec.CommandContext(ctx, ffmpegPath, "-version").Output()

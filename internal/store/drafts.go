@@ -30,11 +30,17 @@ var (
 const maxDraftRanks = 200
 
 type Draft struct {
-	ID       int64          `json:"draft_id"`
-	Name     string         `json:"name"`
-	Revision int64          `json:"revision"`
-	Segments []DraftSegment `json:"segments,omitempty"`
+	ID          int64          `json:"draft_id"`
+	Name        string         `json:"name"`
+	Revision    int64          `json:"revision"`
+	Segments    []DraftSegment `json:"segments,omitempty"`
+	ComboKey    string         `json:"combo_key,omitempty"`
+	Score       int            `json:"score,omitempty"`
+	Recommended bool           `json:"recommended,omitempty"`
+	Reason      string         `json:"reason,omitempty"`
 }
+
+const draftCols = `id, name, revision, segments, combo_key, score, recommended, reason`
 
 type DraftCut struct {
 	ClipID        int64   `json:"clip_id"`
@@ -107,9 +113,9 @@ func (d Draft) Validate(fps int, clips []Clip) error {
 			ready[c.ID] = c
 		}
 	}
-	check := func(cut DraftCut) error {
+	check := func(cut DraftCut, checkGain bool) error {
 		c, ok := ready[cut.ClipID]
-		if !ok || cut.MediaRevision != c.MediaRevision || cut.SourceGainDB != c.EditGainDB {
+		if !ok || cut.MediaRevision != c.MediaRevision || (checkGain && cut.SourceGainDB != c.EditGainDB) {
 			return ErrDraftMedia
 		}
 		if cut.InFrame < 0 || cut.InFrame >= cut.OutFrame || cut.OutFrame > int(math.Round(c.DurationSec*float64(fps))) ||
@@ -121,7 +127,7 @@ func (d Draft) Validate(fps int, clips []Clip) error {
 	totalVideos := 0
 	incoming := 0
 	for index, seg := range d.Segments {
-		if err := check(seg.DraftCut); err != nil {
+		if err := check(seg.DraftCut, true); err != nil {
 			return err
 		}
 		next := 0
@@ -139,7 +145,7 @@ func (d Draft) Validate(fps int, clips []Clip) error {
 			if l.Type == "video" {
 				videos++
 				totalVideos++
-				if err := check(*l.DraftCut); err != nil {
+				if err := check(*l.DraftCut, false); err != nil {
 					return err
 				}
 			} else {
@@ -163,15 +169,15 @@ func (d Draft) Validate(fps int, clips []Clip) error {
 }
 
 func (s *Store) ListDrafts(ctx context.Context, projectID int64) ([]Draft, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, revision FROM drafts WHERE project_id = ? ORDER BY id DESC`, projectID)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+draftCols+` FROM drafts WHERE project_id = ? ORDER BY recommended DESC, score DESC, id DESC`, projectID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	list := []Draft{}
 	for rows.Next() {
-		var d Draft
-		if err := rows.Scan(&d.ID, &d.Name, &d.Revision); err != nil {
+		d, err := scanDraft(rows)
+		if err != nil {
 			return nil, err
 		}
 		list = append(list, d)
@@ -201,7 +207,7 @@ func (s *Store) RankingDrafts(ctx context.Context, projectID int64, refs []Draft
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, revision, segments FROM drafts
+	rows, err := s.db.QueryContext(ctx, `SELECT `+draftCols+` FROM drafts
 		WHERE project_id = ? AND id IN (SELECT value FROM json_each(?))`, projectID, string(keys))
 	if err != nil {
 		return nil, err
@@ -261,19 +267,21 @@ func (s *Store) DraftClips(ctx context.Context, projectID int64, drafts []Draft)
 }
 
 func getDraft(ctx context.Context, q querier, projectID, id int64) (Draft, error) {
-	return scanDraft(q.QueryRowContext(ctx, `SELECT id, name, revision, segments FROM drafts WHERE project_id = ? AND id = ?`, projectID, id))
+	return scanDraft(q.QueryRowContext(ctx, `SELECT `+draftCols+` FROM drafts WHERE project_id = ? AND id = ?`, projectID, id))
 }
 
 func scanDraft(row interface{ Scan(...any) error }) (Draft, error) {
 	var d Draft
 	var segments string
-	err := row.Scan(&d.ID, &d.Name, &d.Revision, &segments)
+	var rec int
+	err := row.Scan(&d.ID, &d.Name, &d.Revision, &segments, &d.ComboKey, &d.Score, &rec, &d.Reason)
 	if err != nil {
 		return Draft{}, notFoundIfNoRows(err)
 	}
 	if err := json.Unmarshal([]byte(segments), &d.Segments); err != nil {
 		return Draft{}, err
 	}
+	d.Recommended = rec != 0
 	return d, nil
 }
 
@@ -378,6 +386,60 @@ func (s *Store) SaveDraftAlternatives(ctx context.Context, projectID int64, draf
 	return tx.Commit()
 }
 
+func (s *Store) ReplaceMatrixDrafts(ctx context.Context, projectID int64, drafts []Draft, briefJSON string) ([]Draft, error) {
+	if len(drafts) > 125 {
+		return nil, ErrDraftInvalid
+	}
+	out := make([]Draft, len(drafts))
+	copy(out, drafts)
+	for i := range out {
+		out[i].Name = strings.TrimSpace(out[i].Name)
+		out[i].ID, out[i].Revision = 0, 0
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if len(out) > 0 {
+		if err := validateDraft(ctx, tx, projectID, out...); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM drafts WHERE project_id = ?`, projectID); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		segs, err := json.Marshal(out[i].Segments)
+		if err != nil {
+			return nil, err
+		}
+		rec := 0
+		if out[i].Recommended {
+			rec = 1
+		}
+		if err := tx.QueryRowContext(ctx,
+			`INSERT INTO drafts (project_id, name, segments, combo_key, score, recommended, reason) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id, revision`,
+			projectID, out[i].Name, string(segs), out[i].ComboKey, out[i].Score, rec, out[i].Reason).Scan(&out[i].ID, &out[i].Revision); err != nil {
+			return nil, err
+		}
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE projects SET matrix_brief = ?, draft_ai_at = COALESCE(draft_ai_at, `+nowSQL+`) WHERE id = ?`,
+		briefJSON, projectID)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *Store) SaveDraft(ctx context.Context, projectID int64, d Draft) (Draft, error) {
 	return s.saveDraft(ctx, projectID, d, false)
 }
@@ -418,17 +480,39 @@ func (s *Store) saveDraft(ctx context.Context, projectID int64, d Draft, variati
 		err = tx.QueryRowContext(ctx, `INSERT INTO drafts (project_id, name, segments) VALUES (?, ?, ?) RETURNING id, revision`,
 			projectID, d.Name, string(segments)).Scan(&d.ID, &d.Revision)
 	} else {
+		var rec int
 		err = tx.QueryRowContext(ctx, `UPDATE drafts SET name = ?, segments = ?, revision = revision + 1
-			WHERE id = ? AND project_id = ? AND revision = ? RETURNING revision`,
-			d.Name, string(segments), d.ID, projectID, d.Revision).Scan(&d.Revision)
+			WHERE id = ? AND project_id = ? AND revision = ? RETURNING revision, combo_key, score, recommended, reason`,
+			d.Name, string(segments), d.ID, projectID, d.Revision).Scan(&d.Revision, &d.ComboKey, &d.Score, &rec, &d.Reason)
 		if errors.Is(err, sql.ErrNoRows) {
 			return Draft{}, ErrDraftConflict
 		}
+		d.Recommended = rec != 0
 	}
 	if err != nil {
 		return Draft{}, err
 	}
 	return d, tx.Commit()
+}
+
+func (s *Store) UpdateProjectMatrixBrief(ctx context.Context, projectID int64, updateFn func(raw string) (string, bool)) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var raw sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT matrix_brief FROM projects WHERE id = ?`, projectID).Scan(&raw); err != nil {
+		return notFoundIfNoRows(err)
+	}
+	next, changed := updateFn(raw.String)
+	if !changed {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE projects SET matrix_brief = ? WHERE id = ?`, next, projectID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) CheckDraftMedia(ctx context.Context, projectID, clipID, revision int64, gain float64) error {
@@ -460,7 +544,8 @@ func (s *Store) DeleteDraft(ctx context.Context, projectID, id, revision int64) 
 
 type DraftExport struct {
 	Draft
-	Captions []subtitle.Segment `json:"captions,omitempty"`
+	Captions  []subtitle.Segment `json:"captions,omitempty"`
+	Watermark *WatermarkExport   `json:"watermark,omitempty"`
 }
 
 func (d Draft) captions(ctx context.Context, q querier, projectID int64) ([]subtitle.Segment, error) {
@@ -468,11 +553,22 @@ func (d Draft) captions(ctx context.Context, q querier, projectID int64) ([]subt
 	if err := q.QueryRowContext(ctx, `SELECT fps FROM projects WHERE id = ?`, projectID).Scan(&fps); err != nil {
 		return nil, err
 	}
-	keys, err := draftSourceIDs([]Draft{d}, false)
+	var activeIDs []int64
+	seen := make(map[int64]bool, len(d.Segments))
+	for _, seg := range d.Segments {
+		if seg.Volume > 0 && !seen[seg.ClipID] {
+			seen[seg.ClipID] = true
+			activeIDs = append(activeIDs, seg.ClipID)
+		}
+	}
+	if len(activeIDs) == 0 {
+		return nil, nil
+	}
+	keys, err := json.Marshal(activeIDs)
 	if err != nil {
 		return nil, err
 	}
-	clips, err := queryClips(ctx, q, `WHERE project_id = ? AND id IN (SELECT value FROM json_each(?))`, projectID, keys)
+	clips, err := queryClips(ctx, q, `WHERE project_id = ? AND id IN (SELECT value FROM json_each(?))`, projectID, string(keys))
 	if err != nil {
 		return nil, err
 	}
@@ -490,12 +586,29 @@ func (d Draft) captions(ctx context.Context, q querier, projectID int64) ([]subt
 	at := 0
 	incoming := 0
 	for _, seg := range d.Segments {
+		if seg.Volume == 0 {
+			at += seg.Advance()
+			incoming = seg.Overlap()
+			continue
+		}
 		begin := float64(seg.InFrame+(incoming+1)/2) / fps
 		end := float64(seg.OutFrame-seg.Overlap()/2) / fps
 		offset := float64(at-seg.InFrame) / fps
 		for _, line := range byID[seg.ClipID] {
+			origDur := line.End - line.Start
+			clampedStart := line.Start < begin
+			clampedEnd := line.End > end
 			line.Start = max(begin, line.Start) + offset
 			line.End = min(end, line.End) + offset
+			if (clampedStart || clampedEnd) && origDur >= 0.35 && line.End-line.Start < 0.25 {
+				continue
+			}
+			if clampedStart {
+				line.Start = math.Floor(line.Start*100+1e-6) / 100
+			}
+			if clampedEnd {
+				line.End = math.Floor(line.End*100+1e-6) / 100
+			}
 			if line.End > line.Start {
 				out = append(out, line)
 			}
@@ -522,7 +635,11 @@ func (s *Store) QueueDraft(ctx context.Context, projectID, id, revision int64, s
 	if err := validateDraft(ctx, tx, projectID, d); err != nil {
 		return "", false, err
 	}
-	job := DraftExport{Draft: d}
+	proj, err := getProjectTx(ctx, tx, projectID)
+	if err != nil {
+		return "", false, err
+	}
+	job := DraftExport{Draft: d, Watermark: proj.ActiveWatermark()}
 	if subs {
 		job.Captions, err = d.captions(ctx, tx, projectID)
 		if err != nil {
@@ -534,6 +651,9 @@ func (s *Store) QueueDraft(ctx context.Context, projectID, id, revision int64, s
 		return "", false, err
 	}
 	label := fmt.Sprintf("D%d-v%d", id, revision)
+	if wmKey := proj.WatermarkKey(); wmKey != "" {
+		label += "-W" + wmKey
+	}
 	if subs {
 		sum := sha256.Sum256(payload)
 		label += fmt.Sprintf("-T%x", sum[:6])

@@ -3,12 +3,15 @@ package ai
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -77,6 +80,9 @@ func (c *Client) Transcribe(ctx context.Context, audioPath string, opts Transcri
 		return Transcript{}, fmt.Errorf("audio terlalu besar untuk ditranskrip (%d MB, maksimal %d MB)",
 			len(audio)>>20, MaxAudioBytes>>20)
 	}
+	if isOmniSTTModel(c.sttModel) {
+		return c.transcribeOmni(ctx, audio, opts)
+	}
 
 	t, err := c.transcribeOnce(ctx, filepath.Base(audioPath), audio, opts)
 	if err != nil {
@@ -127,7 +133,7 @@ func (c *Client) transcribeOnce(ctx context.Context, filename string, audio []by
 	}
 	body := form.Bytes()
 
-	resp, err := c.do(ctx, "POST", "/audio/transcriptions", mw.FormDataContentType(),
+	resp, err := c.doSTT(ctx, "POST", "/audio/transcriptions", mw.FormDataContentType(),
 		func() io.Reader { return bytes.NewReader(body) })
 	if err != nil {
 		return Transcript{}, err
@@ -177,4 +183,222 @@ func languageCode(name string) string {
 		return code
 	}
 	return n
+}
+
+func isOmniSTTModel(model string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "omni")
+}
+
+type omniAudioRequest struct {
+	Model              string         `json:"model"`
+	MaxTokens          int            `json:"max_tokens,omitempty"`
+	Temperature        *float64       `json:"temperature,omitempty"`
+	ChatTemplateKwargs map[string]any `json:"chat_template_kwargs,omitempty"`
+	Messages           []any          `json:"messages"`
+}
+
+func (c *Client) transcribeOmni(ctx context.Context, audio []byte, opts TranscribeOptions) (Transcript, error) {
+	wavBytes := audio
+	if len(audio) < 4 || string(audio[:4]) != "RIFF" {
+		ffmpegBin := c.ffmpegPath
+		if ffmpegBin == "" {
+			ffmpegBin = "ffmpeg"
+		}
+		cmd := exec.CommandContext(ctx, ffmpegBin,
+			"-hide_banner", "-nostdin", "-v", "error",
+			"-i", "pipe:0",
+			"-ac", "1", "-ar", "16000",
+			"-c:a", "pcm_s16le", "-f", "wav", "pipe:1",
+		)
+		cmd.Stdin = bytes.NewReader(audio)
+		var out, errBuf bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			if ctx.Err() != nil {
+				return Transcript{}, ctx.Err()
+			}
+			return Transcript{}, fmt.Errorf("mengubah audio ke wav: %w", err)
+		}
+		wavBytes = out.Bytes()
+		if len(wavBytes) == 0 {
+			return Transcript{}, errors.New("mengubah audio ke wav: hasil kosong")
+		}
+	}
+
+	wavDur := 0.0
+	if len(wavBytes) > 44 {
+		wavDur = float64(len(wavBytes)-44) / 32000.0
+	}
+
+	prompt := `Transkrip ucapan manusia dalam audio ini apa adanya tanpa menerjemahkan. Jangan mengarang teks bila hanya hening, musik, atau suara latar tanpa ucapan. Jawab HANYA satu objek JSON valid {"language":"id","text":"...","segments":[{"start":0.0,"end":2.5,"text":"..."}]}. Bila tidak ada ucapan manusia, jawab {"language":"","text":"","segments":[]}.`
+	if opts.Language != "" {
+		prompt += " Bahasa: " + opts.Language + "."
+	}
+	if opts.Prompt != "" {
+		prompt += " Konteks ejaan: " + opts.Prompt + "."
+	}
+
+	zero := 0.0
+	req := omniAudioRequest{
+		Model:       c.sttModel,
+		MaxTokens:   1024,
+		Temperature: &zero,
+		Messages: []any{
+			map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "text", "text": prompt},
+					map[string]any{
+						"type": "input_audio",
+						"input_audio": map[string]any{
+							"data":   base64.StdEncoding.EncodeToString(wavBytes),
+							"format": "wav",
+						},
+					},
+				},
+			},
+		},
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.sttModel)), "nvidia/nemotron-") {
+		req.ChatTemplateKwargs = map[string]any{"enable_thinking": false}
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return Transcript{}, fmt.Errorf("menyiapkan permintaan audio: %w", err)
+	}
+
+	resp, err := c.doSTT(ctx, http.MethodPost, "/chat/completions", "application/json",
+		func() io.Reader { return bytes.NewReader(body) })
+	if err != nil {
+		return Transcript{}, err
+	}
+	defer resp.Body.Close()
+
+	text, err := c.parseChatHTTPResponse(ctx, resp.Body)
+	if err != nil {
+		return Transcript{}, err
+	}
+
+	search := text
+	if i := strings.LastIndex(text, "</think>"); i >= 0 {
+		search = text[i+len("</think>"):]
+	}
+
+	var raw struct {
+		Language string    `json:"language"`
+		Duration float64   `json:"duration"`
+		Text     string    `json:"text"`
+		Segments []Segment `json:"segments"`
+	}
+	decoded := false
+	pos := 0
+	for range maxJSONStarts {
+		i := strings.IndexByte(search[pos:], '{')
+		if i < 0 {
+			break
+		}
+		pos += i
+		var obj map[string]json.RawMessage
+		if json.NewDecoder(strings.NewReader(search[pos:])).Decode(&obj) == nil {
+			_, hasText := lookupKey(obj, "text")
+			_, hasSegs := lookupKey(obj, "segments")
+			_, hasLang := lookupKey(obj, "language")
+			if (hasText || hasSegs || hasLang) && json.NewDecoder(strings.NewReader(search[pos:])).Decode(&raw) == nil {
+				decoded = true
+				break
+			}
+		}
+		pos++
+	}
+	if !decoded {
+		return Transcript{}, ErrBadAnswer
+	}
+
+	dur := raw.Duration
+	if dur <= 0 {
+		dur = wavDur
+	}
+
+	segs := make([]Segment, 0, len(raw.Segments))
+	for _, s := range raw.Segments {
+		s.Text = strings.TrimSpace(s.Text)
+		if s.Text == "" {
+			continue
+		}
+		if s.End <= s.Start && len(raw.Segments) == 1 && dur > s.Start {
+			s.End = dur
+		}
+		if s.End <= s.Start {
+			continue
+		}
+		segs = append(segs, s)
+	}
+
+	fullText := strings.TrimSpace(raw.Text)
+	if fullText != "" && len(segs) == 0 {
+		end := dur
+		if end <= 0 {
+			end = 2.0
+		}
+		segs = append(segs, Segment{Start: 0, End: end, Text: fullText})
+	}
+	if fullText == "" && len(segs) > 0 {
+		parts := make([]string, len(segs))
+		for i, s := range segs {
+			parts[i] = s.Text
+		}
+		fullText = strings.Join(parts, " ")
+	}
+	if len(segs) == 0 {
+		return Transcript{Duration: dur, Segments: []Segment{}}, nil
+	}
+	lang := languageCode(raw.Language)
+	if lang == "" {
+		lang = "id"
+	}
+	return Transcript{Language: lang, Duration: dur, Text: fullText, Segments: segs}, nil
+}
+
+func IsWhisperPhantom(lang, text string, noSpeechProb, avgLogprob float64, lufs *float64) bool {
+	trimmed := strings.TrimFunc(strings.ToLower(strings.TrimSpace(text)), func(r rune) bool {
+		return strings.ContainsRune(".,!?;:-–—…'\"`♪♫()[] ", r)
+	})
+	if trimmed == "" {
+		return true
+	}
+	phantoms := []string{
+		"thank you for watching",
+		"thanks for watching",
+		"subtitles by",
+		"amara.org",
+		"terima kasih telah menonton",
+		"terima kasih sudah menonton",
+		"시청해주셔서",
+		"ご視聴ありがとうございました",
+		"mbc 뉴스",
+		"подписывайтесь",
+	}
+	quietTrack := lufs != nil && *lufs < -28.0
+	for _, p := range phantoms {
+		if strings.Contains(trimmed, p) && (noSpeechProb > 0.25 || avgLogprob < -0.7 || (lufs != nil && *lufs < -25.0)) {
+			return true
+		}
+	}
+	rawLang := strings.ToLower(strings.TrimSpace(lang))
+	code := languageCode(lang)
+	switch code {
+	case "", "id", "ms", "en", "jw", "su":
+	default:
+		if _, known := languages[rawLang]; !known && len(rawLang) > 2 {
+			return true
+		}
+		if quietTrack || (lufs != nil && *lufs < -20.0) || noSpeechProb > 0.15 || avgLogprob < -0.55 {
+			return true
+		}
+	}
+	if quietTrack && (noSpeechProb > 0.45 || avgLogprob < -0.85) {
+		return true
+	}
+	return false
 }

@@ -51,6 +51,22 @@ export function upload(projectId, segment, files, onProgress) {
   });
 }
 
+export async function uploadWatermarkLogo(projectId, file) {
+  const fd = new FormData();
+  fd.append('file', file, file.name || 'watermark.png');
+  let res;
+  try {
+    res = await fetch(`/api/projects/${projectId}/watermark/logo`, { method: 'POST', body: fd });
+  } catch {
+    throw new Error('Tidak bisa terhubung ke server.');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Gagal mengunggah logo (${res.status}).`);
+  }
+  return data;
+}
+
 // checkDisk menanyakan sisa disk server sebelum upload, supaya file besar
 // tidak sempat dikirim lalu ditolak. Server tetap memeriksa sendiri.
 export async function checkDisk(files) {

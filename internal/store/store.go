@@ -353,6 +353,40 @@ CREATE TABLE draft_ranks (
 	PRIMARY KEY (project_id, input_key)
 );
 `,
+	`
+ALTER TABLE projects ADD COLUMN matrix_brief TEXT NOT NULL DEFAULT '';
+ALTER TABLE drafts ADD COLUMN combo_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE drafts ADD COLUMN score INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE drafts ADD COLUMN recommended INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE drafts ADD COLUMN reason TEXT NOT NULL DEFAULT '';
+`,
+	`
+CREATE TABLE script_briefs (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	title      TEXT    NOT NULL,
+	product    TEXT    NOT NULL DEFAULT '',
+	audience   TEXT    NOT NULL DEFAULT '',
+	tone       TEXT    NOT NULL DEFAULT '',
+	notes      TEXT    NOT NULL DEFAULT '',
+	takes_json TEXT    NOT NULL DEFAULT '{"hooks":[],"bodies":[],"ctas":[]}',
+	created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+	updated_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+ALTER TABLE projects ADD COLUMN brief_id INTEGER REFERENCES script_briefs(id) ON DELETE SET NULL;
+`,
+	`
+ALTER TABLE projects ADD COLUMN watermark_kind TEXT NOT NULL DEFAULT 'none'
+	CHECK (watermark_kind IN ('none', 'text', 'logo'));
+ALTER TABLE projects ADD COLUMN watermark_text TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN watermark_pos TEXT NOT NULL DEFAULT 'top-right'
+	CHECK (watermark_pos IN ('top-left', 'top-right', 'bottom-left', 'bottom-right'));
+ALTER TABLE projects ADD COLUMN watermark_opacity INTEGER NOT NULL DEFAULT 75
+	CHECK (watermark_opacity BETWEEN 15 AND 100);
+ALTER TABLE projects ADD COLUMN watermark_logo_rev INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN brand_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN brand_product TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN brand_hashtags TEXT NOT NULL DEFAULT '';
+`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {

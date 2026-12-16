@@ -50,6 +50,7 @@
 .tl-title:empty { display: none; }
 .tl-title[data-position="center"] { top: 50%; transform: translateY(-50%); }
 .tl-title[data-position="bottom"] { top: auto; bottom: 8%; }
+.tl-stage[data-vertical="1"] .tl-title[data-position="bottom"] { bottom: 18%; }
 .tl-title:is([data-style="badge"], [data-style="cta"]) {
   width: fit-content;
   max-width: 84%;
@@ -64,6 +65,34 @@
 .tl-caption {
   inset: auto 8% var(--tl-caption-bottom);
   white-space: pre-line;
+}
+.tl-watermark {
+  position: absolute;
+  z-index: 4;
+  pointer-events: none;
+  max-width: 45%;
+  inset: 3.5% 4% auto auto;
+}
+.tl-watermark[data-pos="top-left"] { inset: 3.5% auto auto 4%; }
+.tl-watermark[data-pos="top-right"] { inset: 3.5% 4% auto auto; }
+.tl-watermark[data-pos="bottom-left"] { inset: auto auto 3.5% 4%; }
+.tl-watermark[data-pos="bottom-right"] { inset: auto 4% 3.5% auto; }
+.tl-stage[data-vertical="1"] .tl-watermark[data-pos^="bottom-"] { bottom: 12%; }
+.tl-wm-text {
+  display: block;
+  font: 700 3.6cqmin/1.15 Arial, sans-serif;
+  color: #fff;
+  -webkit-text-stroke: .45cqmin #000;
+  paint-order: stroke fill;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tl-wm-logo {
+  display: block;
+  width: 14cqmin;
+  max-width: 100%;
+  height: auto;
 }
 .tl-player output { font-variant-numeric: tabular-nums; }
 .timeline input[type=range] { accent-color: var(--accent); padding-inline: 0; }

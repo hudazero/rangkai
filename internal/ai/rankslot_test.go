@@ -588,3 +588,196 @@ func TestRankDraftsArc(t *testing.T) {
 		})
 	}
 }
+
+func TestComposeMatrixFormulaAndRejections(t *testing.T) {
+	t.Run("formula dan naskah segmen terbaca lengkap", func(t *testing.T) {
+		reply := `{
+  "brief": {
+    "judul_brief": "Seri DetoGreen Harian",
+    "ringkasan": "Fokus ke visual seduhan lalu perkenalan kemasan DetoGreen.",
+    "produk_utama": "DetoGreen",
+    "target_audiens": "Pekerja aktif",
+    "gaya_naskah": "UGC ringan",
+    "pola_terkuat": "H2 -> B2 -> C2",
+    "catatan_visual": "B2 aman dipadukan karena tanpa merek lain.",
+    "caption_utama": "Mulai rutinitas ringan pakai DetoGreen."
+  },
+  "formula": [
+    {"nama": "Formula DetoGreen", "pola": "H1/H2 -> B2 -> C1/C2", "alasan": "Konsisten menampilkan DetoGreen", "konsep_naskah": "Seduh lalu ajak coba"}
+  ],
+  "ditolak": [
+    {"target": "B1", "jenis": "klip", "alasan": "Menampilkan kotak Caladeva sehingga bentrok dengan DetoGreen."},
+    {"target": "H3 + C2", "jenis": "pasangan", "alasan": "Tema keluhan berbeda dari penutup."}
+  ],
+  "naskah_klip": [
+    {"segmen": "b2", "teks_layar": "Seduh hangat tiap pagi", "narasi": "Tinggal seduh teh hangat di gelas kaca.", "posisi": "BOTTOM", "gaya": "Headline"}
+  ],
+  "kombinasi": [
+    {
+      "id": 2,
+      "formula": "Formula DetoGreen",
+      "skor": 92,
+      "rekomendasi": true,
+      "judul": "Seduh Pagi DetoGreen",
+      "alasan": "Visual teh hangat berlanjut natural ke kemasan DetoGreen.",
+      "transisi": ["dissolve", "cut"],
+      "caption": "Coba DetoGreen hari ini!",
+      "naskah_segmen": [
+        {"segmen": "h2", "teks_layar": "Lagi cari teh ringan?", "narasi": "Pagi-pagi paling enak minum yang hangat.", "posisi": "TOP", "gaya": "Headline"},
+        {"segmen": "b2", "teks_layar": "Seduh hangat 2 menit", "narasi": "Lihat warnanya langsung bening hangat.", "posisi": "bottom", "gaya": "badge"}
+      ]
+    }
+  ]
+}`
+		c := newLLMTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, chatReply(reply))
+		})
+		res, err := c.ComposeMatrix(t.Context(), `{"klip":[],"kombinasi":[]}`)
+		if err != nil {
+			t.Fatalf("ComposeMatrix error = %v", err)
+		}
+		if res.Brief.Title != "Seri DetoGreen Harian" || res.Brief.MainProduct != "DetoGreen" {
+			t.Fatalf("Brief = %+v", res.Brief)
+		}
+		if len(res.Brief.Formulas) != 1 || res.Brief.Formulas[0].Name != "Formula DetoGreen" {
+			t.Fatalf("Formulas = %+v", res.Brief.Formulas)
+		}
+		if len(res.Brief.Rejections) != 2 || res.Brief.Rejections[0].Target != "B1" || res.Brief.Rejections[1].Kind != "pasangan" {
+			t.Fatalf("Rejections = %+v", res.Brief.Rejections)
+		}
+		if len(res.Brief.ClipScripts) != 1 || res.Brief.ClipScripts[0].Label != "B2" || res.Brief.ClipScripts[0].Position != "bottom" || res.Brief.ClipScripts[0].Style != "headline" {
+			t.Fatalf("ClipScripts = %+v", res.Brief.ClipScripts)
+		}
+		if len(res.Items) != 1 || res.Items[0].Formula != "Formula DetoGreen" || len(res.Items[0].SegmentScripts) != 2 {
+			t.Fatalf("Items = %+v", res.Items)
+		}
+		if res.Items[0].SegmentScripts[0].Label != "H2" || res.Items[0].SegmentScripts[0].Position != "top" {
+			t.Fatalf("SegmentScripts[0] = %+v", res.Items[0].SegmentScripts[0])
+		}
+	})
+
+	t.Run("semua kombinasi ditolak tetap valid dengan alasan", func(t *testing.T) {
+		reply := `{
+  "brief": {"ringkasan": "Tidak ada pasangan yang selaras merek."},
+  "ditolak": [{"target": "B1", "jenis": "klip", "alasan": "Merek bertentangan dengan seluruh CTA."}],
+  "kombinasi": []
+}`
+		c := newLLMTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, chatReply(reply))
+		})
+		res, err := c.ComposeMatrix(t.Context(), `{"klip":[],"kombinasi":[]}`)
+		if err != nil {
+			t.Fatalf("ComposeMatrix error = %v", err)
+		}
+		if len(res.Items) != 0 || len(res.Brief.Rejections) != 1 || res.Brief.Rejections[0].Target != "B1" {
+			t.Fatalf("res = %+v", res)
+		}
+	})
+
+	t.Run("pola 4 panah dinormalisasi menjadi 3 slot hook body cta", func(t *testing.T) {
+		reply := `{
+  "brief": {"judul_brief": "Uji Pola", "produk_utama": "DetoGreen"},
+  "formula": [
+    {"nama": "F1", "pola": "H3 -> H2 -> B2 -> C2/C3", "hook": ["h2","h3"], "body": ["b2"], "cta": ["c2","c3"], "alasan": "Selaras"}
+  ],
+  "kombinasi": []
+}`
+		c := newLLMTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, chatReply(reply))
+		})
+		res, err := c.ComposeMatrix(t.Context(), `{"klip":[],"kombinasi":[]}`)
+		if err != nil {
+			t.Fatalf("ComposeMatrix error = %v", err)
+		}
+		if len(res.Brief.Formulas) != 1 || res.Brief.Formulas[0].Pattern != "H2/H3 -> B2 -> C2/C3" {
+			t.Fatalf("Pattern = %q, ingin H2/H3 -> B2 -> C2/C3", res.Brief.Formulas[0].Pattern)
+		}
+	})
+}
+
+func TestVisionModelRoutingAndRepair(t *testing.T) {
+	single := New(config.AI{BaseURL: "http://x/v1", APIKey: testKey, LLMModel: "cx/gpt-6-luna"}, nil)
+	if got := single.ScoreVersion(); got != PairPromptVersion+"|cx/gpt-6-luna" {
+		t.Fatalf("single ScoreVersion = %q", got)
+	}
+	if got := VisionVersion(single.ScoreVersion()); got != "visual-v3|cx/gpt-6-luna" {
+		t.Fatalf("single VisionVersion = %q", got)
+	}
+	if got := DraftVersion(single.ScoreVersion()); got != "draf-v3|cx/gpt-6-luna" {
+		t.Fatalf("single DraftVersion = %q", got)
+	}
+
+	split := New(config.AI{BaseURL: "http://x/v1", APIKey: testKey, LLMModel: "cx/gpt-6-luna", VisionModel: "cx/gpt-6.3-astra"}, nil)
+	sv := split.ScoreVersion()
+	if sv != PairPromptVersion+"|cx/gpt-6-luna|cx/gpt-6.3-astra" {
+		t.Fatalf("split ScoreVersion = %q", sv)
+	}
+	if got := VisionVersion(sv); got != "visual-v3|cx/gpt-6.3-astra" {
+		t.Fatalf("split VisionVersion = %q", got)
+	}
+	if got := DraftVersion(sv); got != "draf-v3|cx/gpt-6-luna" {
+		t.Fatalf("split DraftVersion = %q", got)
+	}
+	if got := JoinVersion(sv); got != "sambungan-v1|cx/gpt-6.3-astra" {
+		t.Fatalf("split JoinVersion = %q", got)
+	}
+
+	var calls atomic.Int32
+	c := newLLMTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &req)
+		if req.Model != "vision-khusus" {
+			t.Errorf("model = %q, ingin vision-khusus", req.Model)
+		}
+		if calls.Add(1) == 1 {
+			io.WriteString(w, chatReply(`{"visual":{"produk":"Kotak teh hijau","awal":"","akhir":""}}`))
+			return
+		}
+		io.WriteString(w, chatReply(`{"produk":"Kotak teh hijau","teks_layar":"DetoGreen","aksi":"Mengangkat gelas kaca","awal":"Tangan memegang kotak teh hijau","akhir":"Kaleng hijau dan cangkir di meja","nama_produk":["DetoGreen","botol"]}`))
+	})
+	c.visionModel = "vision-khusus"
+
+	vis, err := c.DescribeClip(t.Context(), []byte("jpg"), []float64{0.1, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0})
+	if err != nil {
+		t.Fatalf("DescribeClip error = %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, ingin 2 (1x repair)", calls.Load())
+	}
+	if len(vis.Keywords) != 1 || vis.Keywords[0] != "DetoGreen" {
+		t.Fatalf("Keywords = %v, ingin [DetoGreen]", vis.Keywords)
+	}
+}
+
+func TestComposeMatrixCodeSlotsAndRepair(t *testing.T) {
+	var calls atomic.Int32
+	c := newLLMTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			io.WriteString(w, chatReply(`jawaban bukan json`))
+			return
+		}
+		io.WriteString(w, chatReply(`{
+  "brief": {"judul_brief": "Uji Slot", "ringkasan": "Ringkas", "caption_utama": "Coba DetoGreen"},
+  "formula": [{"nama": "F1", "hook": ["h1", "h2"], "body": ["b2"], "cta": ["c1", "c2"], "alasan": "Konsisten"}],
+  "ditolak": [{"target": "B1", "jenis": "klip", "alasan": "Merek lain"}],
+  "naskah_klip": [{"segmen": "b2", "teks_layar": "Seduh hangat", "narasi": "Seduh teh."}],
+  "kombinasi": [{"kode": "h2-b2-c2", "formula": "F1", "skor": 91, "rekomendasi": true, "judul": "Paling Pas", "alasan": "Lancar"}]
+}`))
+	})
+	res, err := c.ComposeMatrix(t.Context(), `{"klip":[],"kombinasi":[]}`)
+	if err != nil {
+		t.Fatalf("ComposeMatrix error = %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, ingin 2", calls.Load())
+	}
+	if len(res.Brief.Formulas) != 1 || res.Brief.Formulas[0].Pattern != "H1/H2 -> B2 -> C1/C2" {
+		t.Fatalf("Formulas = %+v", res.Brief.Formulas)
+	}
+	if len(res.Items) != 1 || res.Items[0].Code != "H2-B2-C2" {
+		t.Fatalf("Items = %+v", res.Items)
+	}
+}

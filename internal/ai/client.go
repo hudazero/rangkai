@@ -37,17 +37,29 @@ const (
 // Client memanggil endpoint gaya OpenAI di BaseURL.
 type Client struct {
 	baseURL  string
-	apiKey   string
-	sttModel string
-	llmModel string
-	basePath string
-	http     *http.Client
+	apiKey      string
+	sttBaseURL  string
+	sttAPIKey   string
+	sttBasePath string
+	sttModel    string
+	llmModel      string
+	visionModel   string
+	visionMode    string
+	fallbackModel string
+	ffmpegPath  string
+	basePath    string
+	http            *http.Client
 	// backoff menentukan jeda sebelum percobaan ke-n (n mulai dari 1).
 	// Bisa diganti di tes supaya tidak menunggu.
 	backoff func(n int) time.Duration
 	// plainChat bernilai true setelah server menolak temperature/response_format;
 	// sejak itu permintaan chat dikirim tanpa kedua parameter tersebut.
-	plainChat atomic.Bool
+	plainChat           atomic.Bool
+	plainVisionChat     atomic.Bool
+	plainVideoChat      atomic.Bool
+	plainFallbackChat   atomic.Bool
+	plainFallbackVision atomic.Bool
+	videoUnsupported    atomic.Bool
 }
 
 // New membuat client dari konfigurasi. hc boleh nil; client bawaan memakai
@@ -59,14 +71,69 @@ func New(cfg config.AI, hc *http.Client) *Client {
 	if hc == nil {
 		hc = &http.Client{Timeout: defaultTimeout}
 	}
+	visionModel := strings.TrimSpace(cfg.VisionModel)
+	if visionModel == "" {
+		visionModel = cfg.LLMModel
+	}
+	base := strings.TrimRight(cfg.BaseURL, "/")
+	sttBase := strings.TrimRight(cfg.STTBaseURL, "/")
+	if sttBase == "" {
+		sttBase = base
+	}
+	sttKey := cfg.STTAPIKey
+	if sttKey == "" && sttBase == base {
+		sttKey = cfg.APIKey
+	}
 	return &Client{
-		baseURL:  strings.TrimRight(cfg.BaseURL, "/"),
-		apiKey:   cfg.APIKey,
-		sttModel: cfg.STTModel,
-		llmModel: cfg.LLMModel,
-		basePath: basePath(cfg.BaseURL),
-		http:     hc,
-		backoff:  defaultBackoff,
+		baseURL:     base,
+		apiKey:      cfg.APIKey,
+		sttBaseURL:  sttBase,
+		sttAPIKey:   sttKey,
+		sttBasePath: basePath(sttBase),
+		sttModel:    cfg.STTModel,
+		llmModel:    cfg.LLMModel,
+		visionModel:   visionModel,
+		visionMode:    resolveVisionMode(cfg.VisionMode, visionModel),
+		fallbackModel: resolveFallbackModel(cfg.FallbackModel, base, cfg.LLMModel),
+		ffmpegPath:  "ffmpeg",
+		basePath:    basePath(cfg.BaseURL),
+		http:        hc,
+		backoff:     defaultBackoff,
+	}
+}
+
+func resolveVisionMode(mode, visionModel string) string {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m == "video" || m == "sheet" {
+		return m
+	}
+	if strings.Contains(strings.ToLower(strings.TrimSpace(visionModel)), "super-vl") {
+		return "video"
+	}
+	return ""
+}
+
+func resolveFallbackModel(configured, baseURL, llmModel string) string {
+	v := strings.TrimSpace(configured)
+	switch strings.ToLower(v) {
+	case "none", "off", "false":
+		return ""
+	}
+	if v != "" {
+		return v
+	}
+	if strings.Contains(strings.ToLower(baseURL), "nvidia.com") && !strings.EqualFold(strings.TrimSpace(llmModel), "qwen/qwen4-35b-a3b") {
+		return "qwen/qwen4-35b-a3b"
+	}
+	return ""
+}
+
+func (c *Client) SetFFmpegPath(path string) {
+	if c == nil {
+		return
+	}
+	if p := strings.TrimSpace(path); p != "" {
+		c.ffmpegPath = p
 	}
 }
 
@@ -79,10 +146,14 @@ func basePath(base string) string {
 }
 
 // STTEnabled melaporkan apakah transkrip suara bisa dipakai.
-func (c *Client) STTEnabled() bool { return c != nil && c.sttModel != "" }
+func (c *Client) STTEnabled() bool { return c != nil && c.sttBaseURL != "" && c.sttModel != "" }
 
 // LLMEnabled melaporkan apakah model teks bisa dipakai.
-func (c *Client) LLMEnabled() bool { return c != nil && c.llmModel != "" }
+func (c *Client) LLMEnabled() bool { return c != nil && c.baseURL != "" && c.llmModel != "" }
+
+func (c *Client) NativeVideoEnabled() bool {
+	return c != nil && c.visionMode == "video" && !c.videoUnsupported.Load()
+}
 
 // APIError adalah respons gagal dari server AI.
 type APIError struct {
@@ -99,7 +170,18 @@ func (e *APIError) Error() string {
 
 // Temporary melaporkan apakah error ini layak dicoba lagi nanti.
 func (e *APIError) Temporary() bool {
+	if wrappedBadRequest(e) {
+		return false
+	}
 	return e.Status == http.StatusTooManyRequests || e.Status == http.StatusRequestTimeout || e.Status >= 500
+}
+
+func wrappedBadRequest(apiErr *APIError) bool {
+	if apiErr == nil || apiErr.Status < 500 {
+		return false
+	}
+	m := strings.ToLower(apiErr.Message)
+	return strings.Contains(m, "[400]") || strings.Contains(m, "[422]") || strings.Contains(m, "invalid_request_error")
 }
 
 // IsTemporary melaporkan apakah err kemungkinan hilang bila dicoba lagi:
@@ -136,6 +218,9 @@ func IsConfigError(err error) bool {
 	if !errors.As(err, &apiErr) {
 		return false
 	}
+	if wrappedBadRequest(apiErr) {
+		return mentionsUnknownModel(apiErr.Message)
+	}
 	switch apiErr.Status {
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
 		return true
@@ -167,6 +252,14 @@ func mentionsUnknownModel(msg string) bool {
 // bisa dibaca sekali. Respons sukses dikembalikan utuh; pemanggil yang
 // menutup body.
 func (c *Client) do(ctx context.Context, method, path, contentType string, newBody func() io.Reader) (*http.Response, error) {
+	return c.doTarget(ctx, c.baseURL, c.apiKey, method, path, contentType, newBody)
+}
+
+func (c *Client) doSTT(ctx context.Context, method, path, contentType string, newBody func() io.Reader) (*http.Response, error) {
+	return c.doTarget(ctx, c.sttBaseURL, c.sttAPIKey, method, path, contentType, newBody)
+}
+
+func (c *Client) doTarget(ctx context.Context, baseURL, apiKey, method, path, contentType string, newBody func() io.Reader) (*http.Response, error) {
 	var lastErr error
 	for try := 1; try <= maxTries; try++ {
 		if try > 1 {
@@ -182,7 +275,7 @@ func (c *Client) do(ctx context.Context, method, path, contentType string, newBo
 			}
 		}
 
-		resp, err := c.send(ctx, method, path, contentType, newBody())
+		resp, err := c.sendTarget(ctx, baseURL, apiKey, method, path, contentType, newBody())
 		if err == nil {
 			return resp, nil
 		}
@@ -209,15 +302,15 @@ type retryAfterError struct {
 
 func (e *retryAfterError) Unwrap() error { return e.APIError }
 
-func (c *Client) send(ctx context.Context, method, path, contentType string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+func (c *Client) sendTarget(ctx context.Context, baseURL, apiKey, method, path, contentType string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, body)
 	if err != nil {
 		return nil, fmt.Errorf("menyiapkan permintaan AI: %w", c.netError(err))
 	}
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "application/json")
-	if c.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
 	resp, err := c.http.Do(req)
@@ -244,7 +337,7 @@ func (c *Client) send(ctx context.Context, method, path, contentType string, bod
 // API key disamarkan lebih dulu, baru teksnya dipotong, supaya key yang
 // kebetulan berada di batas potong tidak tersisa sebagai potongan awalnya.
 func (c *Client) errorText(raw []byte) string {
-	return shorten(Redact(c.redactBody(errorMessage(raw)), c.basePath))
+	return shorten(Redact(c.redactBody(errorMessage(raw)), c.basePath, c.sttBasePath))
 }
 
 // errorMessage mengambil pesan dari body error gaya OpenAI
@@ -280,7 +373,7 @@ func shorten(s string) string {
 
 // redact memastikan API key tidak ikut tampil walau server memantulkannya.
 func (c *Client) redact(s string) string {
-	return Redact(s, c.apiKey)
+	return Redact(s, c.apiKey, c.sttAPIKey)
 }
 
 // Redact mengganti setiap kemunculan utuh tiap rahasia di s dengan "***".
@@ -305,23 +398,30 @@ const minKeyTail = 4
 // yang utuh, awalan key di ujung teks juga disamarkan: body error dibaca
 // paling banyak maxErrBody byte, jadi key bisa terpotong di tengah.
 func (c *Client) redactBody(s string) string {
-	if c.apiKey == "" {
+	if c.apiKey == "" && c.sttAPIKey == "" {
 		return s
 	}
 	s = strings.TrimRightFunc(c.redact(s), unicode.IsSpace)
-	for n := len(c.apiKey) - 1; n >= minKeyTail; n-- {
-		if strings.HasSuffix(s, c.apiKey[:n]) {
-			return s[:len(s)-n] + "***"
+	for _, key := range []string{c.apiKey, c.sttAPIKey} {
+		if key == "" {
+			continue
+		}
+		for n := len(key) - 1; n >= minKeyTail; n-- {
+			if strings.HasSuffix(s, key[:n]) {
+				return s[:len(s)-n] + "***"
+			}
 		}
 	}
 	return s
 }
 
 func (c *Client) redactErr(err error) error {
-	if c.apiKey == "" || !strings.Contains(err.Error(), c.apiKey) {
+	msg := err.Error()
+	if (c.apiKey == "" || !strings.Contains(msg, c.apiKey)) &&
+		(c.sttAPIKey == "" || !strings.Contains(msg, c.sttAPIKey)) {
 		return err
 	}
-	return redactedError{msg: c.redact(err.Error()), err: err}
+	return redactedError{msg: c.redact(msg), err: err}
 }
 
 // netError menyiapkan error jaringan dari http.Client untuk dikembalikan:

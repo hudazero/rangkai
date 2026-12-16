@@ -126,6 +126,13 @@ func TestCrossOriginProtection(t *testing.T) {
 	if e.waker.n.Load() != wakes {
 		t.Fatal("request yang ditolak tidak boleh membangunkan worker")
 	}
+
+	rec = e.doWithHeaders(t, http.MethodDelete, "/api/outputs/"+itoa(outs[0].ID), "",
+		map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"})
+	wantStatus(t, rec, http.StatusForbidden)
+	if _, err := e.st.GetOutput(context.Background(), outs[0].ID); err != nil {
+		t.Fatalf("output harus tetap ada setelah DELETE lintas situs: %v", err)
+	}
 }
 
 func TestCrossOriginRenderSubset(t *testing.T) {

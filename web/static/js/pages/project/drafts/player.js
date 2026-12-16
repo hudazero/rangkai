@@ -3,12 +3,21 @@ import { activeAt, advance, cameraAt, endOf, fade, fadeLevel, overlap, span } fr
 function timelineCaptions(list, fps, captions) {
   const out = [];
   list.forEach((s, i) => {
+    if (s.volume === 0) return;
     const begin = (s.in_frame + Math.floor((overlap(list[i - 1]) + 1) / 2)) / fps;
     const end = (s.out_frame - Math.floor(overlap(s) / 2)) / fps;
     const offset = (s.at - s.in_frame) / fps;
     for (const line of captions[s.clip_id] || []) {
-      const from = Math.max(begin, line.start) + offset, to = Math.min(end, line.end) + offset;
-      if (to > from) out.push({ from: Math.round(from * 100) * 10, to: Math.round(to * 100) * 10, text: line.text });
+      const origDur = line.end - line.start;
+      const clampedStart = line.start < begin;
+      const clampedEnd = line.end > end;
+      const from = Math.max(begin, line.start) + offset;
+      const to = Math.min(end, line.end) + offset;
+      if (to <= from) continue;
+      if ((clampedStart || clampedEnd) && origDur >= 0.35 && to - from < 0.25) continue;
+      const fromMs = (clampedStart ? Math.floor(from * 100 + 1e-6) : Math.round(from * 100)) * 10;
+      const toMs = (clampedEnd ? Math.floor(to * 100 + 1e-6) : Math.round(to * 100)) * 10;
+      if (toMs > fromMs) out.push({ from: fromMs, to: toMs, text: line.text });
     }
   });
   return out;
@@ -23,8 +32,9 @@ export function timelinePlayer(h, projectID, onPlay, { height = 330, onUpdate = 
   const videos = [current, next, overlay];
   const caption = h('div', { class: 'tl-caption' });
   const title = h('div', { class: 'tl-title' });
+  const watermark = h('div', { class: 'tl-watermark', hidden: true });
   const shade = h('div', { class: 'tl-fade', hidden: true });
-  const stage = h('div', { class: 'tl-stage' }, videos, shade, title, caption);
+  const stage = h('div', { class: 'tl-stage' }, videos, shade, watermark, title, caption);
   const status = h('div', { class: 'muted small', role: 'status' });
   const play = h('button', { type: 'button', onclick: toggle }, 'Putar');
   const scrub = h('input', { type: 'range', min: 0, step: 1, value: 0, 'aria-label': 'Posisi draf',
@@ -35,6 +45,7 @@ export function timelinePlayer(h, projectID, onPlay, { height = 330, onUpdate = 
 
   let list = [], clips, fps, total = 0, index = -1, frame = 0;
   let captions = {}, lines = [];
+  let silent = false;
   let playing = false, pending = 0, generation = 0, stopAt = 0;
   let loadedLayer, visibleTitle;
   const source = (cut) => '/api/projects/' + projectID + '/clips/' + cut.clip_id + '/media?rev=' + cut.media_revision + '&gain=' + (cut.source_gain_db || 0);
@@ -59,7 +70,7 @@ export function timelinePlayer(h, projectID, onPlay, { height = 330, onUpdate = 
       video.onloadedmetadata = null;
       if (Math.abs(video.currentTime - position / fps) > 0.001) video.currentTime = position / fps;
       if (video === current) {
-        video.muted = cut.volume === 0;
+        video.muted = silent || cut.volume === 0;
         video.volume = cut.volume;
         video.hidden = false;
         sync();
@@ -126,7 +137,7 @@ export function timelinePlayer(h, projectID, onPlay, { height = 330, onUpdate = 
   }
 
   function drawCaption() {
-    const ms = Math.floor(frame * (1 / fps) * 1000);
+    const ms = Math.floor((frame * 1000 + 0.5) / fps);
     const text = frame === total ? '' : lines.filter((l) => l.from <= ms && ms < l.to).map((l) => l.text).reverse().join('\n');
     if (caption.textContent !== text) caption.textContent = text;
   }
@@ -139,7 +150,7 @@ export function timelinePlayer(h, projectID, onPlay, { height = 330, onUpdate = 
       loadedLayer = layer;
       overlay.dataset.position = layer?.position || 'full';
       overlay.style.setProperty('--tl-inset-size', (layer?.width_pct || 100) + '%');
-      prepare(overlay, layer, at);
+      prepare(overlay, layer && { ...layer, source_gain_db: clips.get(layer.clip_id)?.edit_gain_db || 0 }, at);
     }
     if (!visible && !overlay.paused) overlay.pause();
     if (visible && overlay.readyState >= 1 && !overlay.seeking) {
@@ -159,6 +170,7 @@ export function timelinePlayer(h, projectID, onPlay, { height = 330, onUpdate = 
     const mixed = overlap(seg) > 0 && local >= advance(seg);
     const delta = local - advance(seg);
     const ratio = mixed ? delta / overlap(seg) : 0;
+    current.muted = silent || seg.volume === 0;
     current.volume = seg.volume * (1 - ratio);
     if (!mixed) {
       next.hidden = true;
@@ -174,13 +186,17 @@ export function timelinePlayer(h, projectID, onPlay, { height = 330, onUpdate = 
     next.style.opacity = ratio;
     next.hidden = next.readyState < 2;
     next.volume = incoming.volume * ratio;
-    next.muted = incoming.volume === 0;
+    next.muted = silent || incoming.volume === 0;
     return true;
   }
 
   function advancePlayback() {
     const boundary = list[index].at + span(list[index]);
-    if (next.paused || next.seeking || next.readyState < 2) return seek(boundary, true, stopAt);
+    const mixed = overlap(list[index]) > 0;
+    const incoming = list[index + 1];
+    if ((mixed && next.paused) || next.seeking || next.readyState < 2 || Math.abs(next.currentTime - incoming.in_frame / fps) > 0.05) {
+      return seek(boundary, true, stopAt);
+    }
     current.pause();
     [current, next] = [next, current];
     index++;
@@ -188,6 +204,7 @@ export function timelinePlayer(h, projectID, onPlay, { height = 330, onUpdate = 
     current.hidden = false;
     current.style.opacity = '';
     current.style.zIndex = 0;
+    current.muted = silent || list[index].volume === 0;
     current.volume = list[index].volume;
     next.style.zIndex = 1;
     prepare(next, list[index + 1], list[index + 1]?.in_frame);
@@ -273,6 +290,27 @@ export function timelinePlayer(h, projectID, onPlay, { height = 330, onUpdate = 
     seek(from >= total ? 0 : from, true, until);
   }
 
+  function setWatermark(project) {
+    const kind = project?.watermark_kind || 'none';
+    const pos = project?.watermark_pos || 'top-right';
+    const op = Math.min(100, Math.max(15, Number(project?.watermark_opacity) || 75)) / 100;
+    watermark.dataset.pos = pos;
+    watermark.style.opacity = String(op);
+    if (kind === 'text' && project?.watermark_text?.trim()) {
+      watermark.hidden = false;
+      watermark.replaceChildren(h('span', { class: 'tl-wm-text' }, project.watermark_text.trim()));
+      return;
+    }
+    if (kind === 'logo' && Number(project?.watermark_logo_rev) > 0) {
+      watermark.hidden = false;
+      const src = `/api/projects/${projectID}/watermark/logo?rev=${encodeURIComponent(project.watermark_logo_rev)}`;
+      watermark.replaceChildren(h('img', { class: 'tl-wm-logo', src, alt: '' }));
+      return;
+    }
+    watermark.hidden = true;
+    watermark.replaceChildren();
+  }
+
   function clear(message = '') {
     halt();
     index = -1;
@@ -283,6 +321,7 @@ export function timelinePlayer(h, projectID, onPlay, { height = 330, onUpdate = 
     report(message, message ? 'empty' : '');
     loadedLayer = visibleTitle = undefined;
     title.textContent = '';
+    setWatermark(null);
     el.hidden = true;
     for (const v of videos) prepare(v, null);
   }
@@ -301,10 +340,21 @@ export function timelinePlayer(h, projectID, onPlay, { height = 330, onUpdate = 
   const onVisibility = () => { if (document.hidden) pause(); };
   document.addEventListener('visibilitychange', onVisibility);
   return {
-    el, stage, status, pause, clear, toggle, run,
+    el, stage, status, pause, clear, toggle, run, setWatermark,
     playing: () => playing,
     time: () => fps ? (frame + .001) / fps : 0,
     seek: (to) => seek(to, playing),
+    silence(on) {
+      silent = on;
+      if (index >= 0 && list[index]) {
+        current.muted = silent || list[index].volume === 0;
+        const incoming = list[index + 1];
+        if (incoming && overlap(list[index]) > 0 && frame - list[index].at >= advance(list[index])) {
+          next.muted = silent || incoming.volume === 0;
+        }
+      }
+    },
+    total: () => fps ? total / fps : 0,
     showSubtitles(show) { caption.hidden = !show; },
     captions(map) {
       captions = map || {};
@@ -328,8 +378,11 @@ export function timelinePlayer(h, projectID, onPlay, { height = 330, onUpdate = 
       el.hidden = false;
       stage.style.aspectRatio = project.width + ' / ' + project.height;
       stage.style.maxWidth = Math.round(height * project.width / project.height) + 'px';
+      const vertical = project.height > project.width;
+      stage.dataset.vertical = vertical ? '1' : '0';
       const bottomTitle = list.some((s) => s.titles.some((l) => l.position === 'bottom'));
-      stage.style.setProperty('--tl-caption-bottom', bottomTitle ? '28%' : project.height > project.width ? '22%' : '8%');
+      stage.style.setProperty('--tl-caption-bottom', bottomTitle ? (vertical ? '30%' : '28%') : vertical ? '22%' : '8%');
+      setWatermark(project);
       scrub.max = total;
       seek(at, play);
     },

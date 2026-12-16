@@ -2,9 +2,16 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 )
+
+var ErrNoWatermarkLogo = errors.New("Unggah logo watermark terlebih dulu.")
 
 // Project adalah satu kumpulan klip Hook/Body/CTA dengan ukuran output yang sama.
 type Project struct {
@@ -18,8 +25,36 @@ type Project struct {
 	CreatedAt   string `json:"created_at"`
 	// ArrangedAt adalah waktu pengguna menekan "Susun kombinasi" (format sama
 	// dengan CreatedAt), atau nil bila belum disusun. Lihat SetArranged.
-	ArrangedAt *string `json:"arranged_at"`
-	DraftAIAt  *string `json:"draft_ai_at"`
+	ArrangedAt       *string `json:"arranged_at"`
+	DraftAIAt        *string `json:"draft_ai_at"`
+	MatrixBrief      string  `json:"-"`
+	BriefID          *int64  `json:"brief_id"`
+	WatermarkKind    string  `json:"watermark_kind"`
+	WatermarkText    string  `json:"watermark_text"`
+	WatermarkPos     string  `json:"watermark_pos"`
+	WatermarkOpacity int     `json:"watermark_opacity"`
+	WatermarkLogoRev int64   `json:"watermark_logo_rev"`
+	BrandName        string  `json:"brand_name"`
+	BrandProduct     string  `json:"brand_product"`
+	BrandHashtags    string  `json:"brand_hashtags"`
+}
+
+type WatermarkExport struct {
+	Kind    string `json:"kind"`
+	Text    string `json:"text,omitempty"`
+	Pos     string `json:"pos"`
+	Opacity int    `json:"opacity"`
+	LogoRev int64  `json:"logo_rev,omitempty"`
+}
+
+type ProjectBranding struct {
+	WatermarkKind    string
+	WatermarkText    string
+	WatermarkPos     string
+	WatermarkOpacity int
+	BrandName        string
+	BrandProduct     string
+	BrandHashtags    string
 }
 
 // NewProject adalah data untuk membuat proyek baru.
@@ -29,14 +64,22 @@ type NewProject struct {
 	Height      int
 	FPS         int
 	TrimSilence bool
+	BriefID     *int64
 }
 
-const projectCols = `id, name, width, height, fps, trim_silence, created_at, arranged_at, draft_ai_at`
+const projectCols = `id, name, width, height, fps, trim_silence, created_at, arranged_at, draft_ai_at, matrix_brief, brief_id,
+	watermark_kind, watermark_text, watermark_pos, watermark_opacity, watermark_logo_rev, brand_name, brand_product, brand_hashtags`
 
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var p Project
 	var arranged, draftAI sql.NullString
-	err := row.Scan(&p.ID, &p.Name, &p.Width, &p.Height, &p.FPS, &p.TrimSilence, &p.CreatedAt, &arranged, &draftAI)
+	var briefID sql.NullInt64
+	err := row.Scan(
+		&p.ID, &p.Name, &p.Width, &p.Height, &p.FPS, &p.TrimSilence, &p.CreatedAt,
+		&arranged, &draftAI, &p.MatrixBrief, &briefID,
+		&p.WatermarkKind, &p.WatermarkText, &p.WatermarkPos, &p.WatermarkOpacity,
+		&p.WatermarkLogoRev, &p.BrandName, &p.BrandProduct, &p.BrandHashtags,
+	)
 	if arranged.Valid {
 		v := arranged.String
 		p.ArrangedAt = &v
@@ -45,14 +88,68 @@ func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 		v := draftAI.String
 		p.DraftAIAt = &v
 	}
+	if briefID.Valid {
+		v := briefID.Int64
+		p.BriefID = &v
+	}
 	return p, err
+}
+
+func (p Project) ActiveWatermark() *WatermarkExport {
+	pos := p.WatermarkPos
+	switch pos {
+	case "top-left", "top-right", "bottom-left", "bottom-right":
+	default:
+		pos = "top-right"
+	}
+	op := p.WatermarkOpacity
+	if op == 0 {
+		op = 75
+	} else {
+		op = min(100, max(15, op))
+	}
+	switch p.WatermarkKind {
+	case "text":
+		txt := strings.TrimSpace(p.WatermarkText)
+		if txt == "" {
+			return nil
+		}
+		return &WatermarkExport{Kind: "text", Text: txt, Pos: pos, Opacity: op}
+	case "logo":
+		if p.WatermarkLogoRev <= 0 {
+			return nil
+		}
+		return &WatermarkExport{Kind: "logo", Pos: pos, Opacity: op, LogoRev: p.WatermarkLogoRev}
+	}
+	return nil
+}
+
+func (p Project) WatermarkKey() string {
+	wm := p.ActiveWatermark()
+	if wm == nil {
+		return ""
+	}
+	raw, err := json.Marshal(wm)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:4])
+}
+
+func getProjectTx(ctx context.Context, q querier, id int64) (Project, error) {
+	p, err := scanProject(q.QueryRowContext(ctx, `SELECT `+projectCols+` FROM projects WHERE id = ?`, id))
+	if err != nil {
+		return Project{}, notFoundIfNoRows(err)
+	}
+	return p, nil
 }
 
 // CreateProject menyimpan proyek baru.
 func (s *Store) CreateProject(ctx context.Context, n NewProject) (Project, error) {
 	row := s.db.QueryRowContext(ctx,
-		`INSERT INTO projects (name, width, height, fps, trim_silence) VALUES (?, ?, ?, ?, ?) RETURNING `+projectCols,
-		n.Name, n.Width, n.Height, n.FPS, n.TrimSilence)
+		`INSERT INTO projects (name, width, height, fps, trim_silence, brief_id) VALUES (?, ?, ?, ?, ?, ?) RETURNING `+projectCols,
+		n.Name, n.Width, n.Height, n.FPS, n.TrimSilence, n.BriefID)
 	p, err := scanProject(row)
 	if err != nil {
 		return Project{}, fmt.Errorf("membuat proyek: %w", err)
@@ -166,4 +263,65 @@ func (s *Store) DeleteProject(ctx context.Context, id int64) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (s *Store) SetProjectBrief(ctx context.Context, projectID int64, briefID *int64) (Project, error) {
+	p, err := scanProject(s.db.QueryRowContext(ctx,
+		`UPDATE projects SET brief_id = ? WHERE id = ? RETURNING `+projectCols,
+		briefID, projectID))
+	if err != nil {
+		return Project{}, notFoundIfNoRows(err)
+	}
+	return p, nil
+}
+
+func (s *Store) UpdateProjectBranding(ctx context.Context, projectID int64, b ProjectBranding) (Project, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Project{}, err
+	}
+	defer tx.Rollback()
+	cur, err := getProjectTx(ctx, tx, projectID)
+	if err != nil {
+		return Project{}, err
+	}
+	if b.WatermarkKind == "logo" && cur.WatermarkLogoRev <= 0 {
+		return Project{}, ErrNoWatermarkLogo
+	}
+	p, err := scanProject(tx.QueryRowContext(ctx,
+		`UPDATE projects SET
+			watermark_kind = ?, watermark_text = ?, watermark_pos = ?, watermark_opacity = ?,
+			brand_name = ?, brand_product = ?, brand_hashtags = ?
+		WHERE id = ? RETURNING `+projectCols,
+		b.WatermarkKind, b.WatermarkText, b.WatermarkPos, b.WatermarkOpacity,
+		b.BrandName, b.BrandProduct, b.BrandHashtags, projectID))
+	if err != nil {
+		return Project{}, notFoundIfNoRows(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Project{}, err
+	}
+	return p, nil
+}
+
+func (s *Store) BumpWatermarkLogo(ctx context.Context, projectID int64) (Project, error) {
+	p, err := scanProject(s.db.QueryRowContext(ctx,
+		`UPDATE projects SET watermark_logo_rev = watermark_logo_rev + 1, watermark_kind = 'logo' WHERE id = ? RETURNING `+projectCols,
+		projectID))
+	if err != nil {
+		return Project{}, notFoundIfNoRows(err)
+	}
+	return p, nil
+}
+
+func (s *Store) ClearWatermarkLogo(ctx context.Context, projectID int64) (Project, error) {
+	p, err := scanProject(s.db.QueryRowContext(ctx,
+		`UPDATE projects SET watermark_logo_rev = 0,
+			watermark_kind = CASE WHEN watermark_kind = 'logo' THEN 'none' ELSE watermark_kind END
+		WHERE id = ? RETURNING `+projectCols,
+		projectID))
+	if err != nil {
+		return Project{}, notFoundIfNoRows(err)
+	}
+	return p, nil
 }

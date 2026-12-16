@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 // maxChatBody membatasi ukuran jawaban chat yang dibaca dari server.
@@ -18,22 +19,40 @@ const maxChatBody = 1 << 20
 
 // ErrLLMDisabled dikembalikan bila model teks tidak dikonfigurasi.
 var ErrLLMDisabled = errors.New("penilaian AI tidak aktif: RANGKAI_LLM_MODEL kosong")
+var ErrNoVideo = errors.New("model tidak menerima video")
+var errTempNoVideo = fmt.Errorf("sementara: %w", ErrNoVideo)
 
 // chatMessage adalah satu pesan dalam percakapan gaya OpenAI.
 type chatMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
 	Image   string `json:"-"`
+	Video   string `json:"-"`
 }
 
 func JPEGURL(data []byte) string {
 	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(data)
 }
 
+func MP4URL(data []byte) string {
+	return "data:video/mp4;base64," + base64.StdEncoding.EncodeToString(data)
+}
+
 func (m chatMessage) MarshalJSON() ([]byte, error) {
-	if m.Image == "" {
+	if m.Image == "" && m.Video == "" {
 		type plain chatMessage
 		return json.Marshal(plain(m))
+	}
+	if m.Video != "" {
+		parts := make([]any, 0, 2)
+		if m.Content != "" {
+			parts = append(parts, map[string]any{"type": "text", "text": m.Content})
+		}
+		parts = append(parts, map[string]any{
+			"type":      "video_url",
+			"video_url": map[string]any{"url": m.Video},
+		})
+		return json.Marshal(map[string]any{"role": m.Role, "content": parts})
 	}
 	return json.Marshal(wireMessages([]AgentMessage{{Role: m.Role, Content: m.Content, Images: []string{m.Image}}})[0])
 }
@@ -46,10 +65,12 @@ type responseFormat struct {
 // chatRequest adalah body POST /chat/completions. Temperature dan
 // ResponseFormat dikosongkan (tidak dikirim) bila server pernah menolaknya.
 type chatRequest struct {
-	Model          string          `json:"model"`
-	Messages       []chatMessage   `json:"messages"`
-	Temperature    *float64        `json:"temperature,omitempty"`
-	ResponseFormat *responseFormat `json:"response_format,omitempty"`
+	Model              string          `json:"model"`
+	Messages           []chatMessage   `json:"messages"`
+	MaxTokens          int             `json:"max_tokens,omitempty"`
+	Temperature        *float64        `json:"temperature,omitempty"`
+	ResponseFormat     *responseFormat `json:"response_format,omitempty"`
+	ChatTemplateKwargs map[string]any  `json:"chat_template_kwargs,omitempty"`
 }
 
 // chatResponse adalah bagian jawaban /chat/completions yang dipakai.
@@ -68,19 +89,101 @@ type chatResponse struct {
 // chatJSON mengirim percakapan ke /chat/completions dan mengembalikan isi
 // jawaban pertama. Memakai temperature 0 dan response_format json_object,
 // kecuali server pernah menolaknya.
+func (c *Client) canFallback(ctx context.Context, primary string, err error) bool {
+	return c != nil && err != nil && ctx.Err() == nil && c.fallbackModel != "" &&
+		!strings.EqualFold(c.fallbackModel, primary) && (IsTemporary(err) || IsTimeout(err))
+}
+
 func (c *Client) chatJSON(ctx context.Context, msgs []chatMessage) (string, error) {
-	if !c.LLMEnabled() {
+	if c == nil {
 		return "", ErrLLMDisabled
 	}
-	plain := c.plainChat.Load()
-	content, err := c.chatOnce(ctx, msgs, plain)
-	if err != nil && !plain && rejectsJSONMode(err) {
-		// Tidak semua model menerima kedua parameter itu. Pilihan ini diingat
-		// supaya penolakan yang sama tidak terulang di setiap panggilan.
-		c.plainChat.Store(true)
-		content, err = c.chatOnce(ctx, msgs, true)
+	content, err := c.chatJSONWithModel(ctx, c.llmModel, &c.plainChat, msgs)
+	if c.canFallback(ctx, c.llmModel, err) {
+		if fb, fbErr := c.chatJSONWithModel(ctx, c.fallbackModel, &c.plainFallbackChat, msgs); fbErr == nil {
+			return fb, nil
+		}
 	}
-	if err != nil && len(msgs) > 1 && msgs[1].Image != "" && rejectsImage(err) {
+	return content, err
+}
+
+func (c *Client) chatVisionJSON(ctx context.Context, msgs []chatMessage) (string, error) {
+	if c == nil {
+		return "", ErrLLMDisabled
+	}
+	model := c.visionModel
+	if model == "" {
+		model = c.llmModel
+	}
+	content, err := c.chatJSONWithModel(ctx, model, &c.plainVisionChat, msgs)
+	if c.canFallback(ctx, model, err) {
+		if fb, fbErr := c.chatJSONWithModel(ctx, c.fallbackModel, &c.plainFallbackVision, msgs); fbErr == nil {
+			return fb, nil
+		}
+	}
+	return content, err
+}
+
+func (c *Client) chatVideoJSON(ctx context.Context, msgs []chatMessage) (string, error) {
+	if c == nil {
+		return "", ErrLLMDisabled
+	}
+	model := c.visionModel
+	if model == "" {
+		model = c.llmModel
+	}
+	if model == "" {
+		return "", ErrLLMDisabled
+	}
+	plain := c.plainVideoChat.Load()
+	content, err := c.chatOnceModel(ctx, model, msgs, plain)
+	if err != nil && !plain && (rejectsJSONMode(err) || rejectsImage(err)) {
+		c.plainVideoChat.Store(true)
+		content, err = c.chatOnceModel(ctx, model, msgs, true)
+	}
+	if err != nil && c.canFallback(ctx, model, err) {
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError {
+			return "", errTempNoVideo
+		}
+	}
+	if err != nil && rejectsVideo(err) {
+		return "", ErrNoVideo
+	}
+	return content, err
+}
+
+func rejectsVideo(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || IsConfigError(err) {
+		return false
+	}
+	msg := strings.ToLower(apiErr.Message)
+	for _, hint := range []string{"context_length", "maximum context", "context length", "too many tokens", "max_tokens"} {
+		if strings.Contains(msg, hint) {
+			return false
+		}
+	}
+	switch apiErr.Status {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusUnsupportedMediaType,
+		http.StatusUnprocessableEntity, http.StatusInternalServerError, http.StatusNotImplemented:
+		return true
+	}
+	return false
+}
+
+func (c *Client) chatJSONWithModel(ctx context.Context, model string, plainFlag *atomic.Bool, msgs []chatMessage) (string, error) {
+	if c == nil || model == "" {
+		return "", ErrLLMDisabled
+	}
+	plain := plainFlag.Load()
+	content, err := c.chatOnceModel(ctx, model, msgs, plain)
+	hasImage := len(msgs) > 1 && msgs[1].Image != ""
+	if err != nil && !plain && (rejectsJSONMode(err) || (hasImage && rejectsImage(err))) {
+		plainFlag.Store(true)
+		content, err = c.chatOnceModel(ctx, model, msgs, true)
+	}
+	if err != nil && hasImage && rejectsImage(err) {
 		return "", ErrNoVision
 	}
 	return content, err
@@ -91,6 +194,12 @@ func rejectsImage(err error) bool {
 	if !errors.As(err, &apiErr) || IsConfigError(err) {
 		return false
 	}
+	msg := strings.ToLower(apiErr.Message)
+	for _, hint := range []string{"context_length", "maximum context", "context length", "too many tokens", "max_tokens"} {
+		if strings.Contains(msg, hint) {
+			return false
+		}
+	}
 	switch apiErr.Status {
 	case http.StatusBadRequest, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
 		return true
@@ -100,12 +209,24 @@ func rejectsImage(err error) bool {
 
 // chatOnce mengirim satu permintaan chat. Percobaan ulang untuk error
 // sementara dan redaksi API key sudah ditangani do/send.
-func (c *Client) chatOnce(ctx context.Context, msgs []chatMessage, plain bool) (string, error) {
-	req := chatRequest{Model: c.llmModel, Messages: msgs}
+func modelTuning(baseURL, model string) (int, map[string]any) {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if strings.HasPrefix(m, "nvidia/nemotron-") {
+		return 4096, map[string]any{"enable_thinking": false}
+	}
+	if strings.Contains(strings.ToLower(baseURL), "nvidia.com") {
+		return 8192, nil
+	}
+	return 0, nil
+}
+
+func (c *Client) chatOnceModel(ctx context.Context, model string, msgs []chatMessage, plain bool) (string, error) {
+	req := chatRequest{Model: model, Messages: msgs}
 	if !plain {
 		zero := 0.0
 		req.Temperature = &zero
 		req.ResponseFormat = &responseFormat{Type: "json_object"}
+		req.MaxTokens, req.ChatTemplateKwargs = modelTuning(c.baseURL, model)
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -119,7 +240,11 @@ func (c *Client) chatOnce(ctx context.Context, msgs []chatMessage, plain bool) (
 	}
 	defer resp.Body.Close()
 
-	data, err := c.readChatBody(resp.Body)
+	return c.parseChatHTTPResponse(ctx, resp.Body)
+}
+
+func (c *Client) parseChatHTTPResponse(ctx context.Context, body io.Reader) (string, error) {
+	data, err := c.readChatBody(body)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -127,18 +252,12 @@ func (c *Client) chatOnce(ctx context.Context, msgs []chatMessage, plain bool) (
 		return "", err
 	}
 
-	// Body sudah terbaca utuh, jadi JSON yang rusak atau terpotong di sini
-	// memang jawaban yang rusak, bukan gangguan jaringan. Decoder dipakai
-	// (bukan Unmarshal) supaya teks sisa di belakang objek diabaikan.
 	var out chatResponse
 	if err := json.NewDecoder(bytes.NewReader(data)).Decode(&out); err != nil {
 		return "", fmt.Errorf("%w: %s", ErrBadAnswer, c.redact(err.Error()))
 	}
 	if len(out.Choices) == 0 {
 		if hasJSONValue(out.Error) {
-			// Router membungkus kegagalan upstream (misalnya kuota habis)
-			// sebagai HTTP 200. Diperlakukan seperti respons error biasa supaya
-			// 429/5xx menjeda penilaian dan pesan server tidak hilang.
 			return "", &APIError{Status: embeddedErrorStatus(out.Error), Message: c.errorText(data)}
 		}
 		return "", fmt.Errorf("%w: jawaban kosong", ErrBadAnswer)
@@ -260,7 +379,7 @@ func rejectsJSONMode(err error) bool {
 	if !errors.As(err, &apiErr) {
 		return false
 	}
-	if apiErr.Status != http.StatusBadRequest && apiErr.Status != http.StatusUnprocessableEntity {
+	if apiErr.Status != http.StatusBadRequest && apiErr.Status != http.StatusUnprocessableEntity && !wrappedBadRequest(apiErr) {
 		return false
 	}
 	msg := strings.ToLower(apiErr.Message)

@@ -296,6 +296,15 @@ func (s *Store) ClaimQueuedOutput(ctx context.Context) (o Output, ok bool, err e
 				WHERE c.id IN (o.hook_clip_id, o.body_clip_id, o.cta_clip_id)
 					AND (c.status <> 'ready'
 						OR (o.subtitles AND c.transcript_status IN ('queued', 'processing'))))
+				AND NOT (o.draft_json <> '' AND EXISTS (
+					SELECT 1 FROM json_each(o.draft_json, '$.segments') seg
+					JOIN clips c ON c.project_id = o.project_id
+						AND c.status IN ('uploading', 'queued', 'processing')
+						AND (c.id = json_extract(seg.value, '$.clip_id')
+							OR (json_type(seg.value, '$.layers') = 'array' AND EXISTS (
+								SELECT 1 FROM json_each(seg.value, '$.layers') lay
+								WHERE json_extract(lay.value, '$.type') = 'video'
+									AND c.id = json_extract(lay.value, '$.clip_id'))))))
 			ORDER BY o.queue_pos, o.id LIMIT 1)
 		RETURNING `+outputCols)
 	o, err = scanOutput(row)

@@ -496,7 +496,7 @@ func TestUnknownTool(t *testing.T) {
 
 func TestBadArgs(t *testing.T) {
 	e := newEnv(t, testLimits(),
-		calls(tc{"lihat_klip", `{"klip":"Z9"}`}, tc{"potong_klip", `{"klip":"H1","buang_awal":"abc"}`}, tc{"lihat_klip", `{"tidak_dikenal":1}`}),
+		calls(tc{"lihat_klip", `{"klip":"Z9"}`}, tc{"ubah_transkrip", `{"klip":"H1","baris":[{"nomor":"abc","teks":"x"}]}`}, tc{"lihat_klip", `{"tidak_dikenal":1}`}),
 		answer("Oke."))
 	e.addClip(store.SegmentHook, 10)
 	start := e.send("coba")
@@ -620,24 +620,21 @@ func TestPesanRamah(t *testing.T) {
 
 func TestApprovePotong(t *testing.T) {
 	e := newEnv(t, testLimits(),
-		calls(tc{"potong_klip", `{"klip":"H1","buang_awal":"1,5 dtk"}`}),
+		calls(tc{"ulangi_transkrip", `{"klip":"H1"}`}),
 		func(_ context.Context, msgs []ai.AgentMessage, _ []ai.ToolDef) (ai.AgentReply, error) {
 			checkPairs(t, msgs[1:])
-			if c := lastToolContent(msgs); !strings.Contains(c, "Perubahan tersimpan") {
+			if c := lastToolContent(msgs); !strings.Contains(c, "diantrikan ulang") {
 				t.Errorf("hasil eksekusi: %q", c)
 			}
-			return ai.AgentReply{Content: "H1 sudah dipotong."}, nil
+			return ai.AgentReply{Content: "H1 diantrikan."}, nil
 		})
 	h1 := e.addClip(store.SegmentHook, 10)
-	start := e.send("potong awal H1")
+	start := e.send("ulangi transkrip H1")
 	e.waitRun(start.Run.ID, store.RunMenunggu)
 	e.waitIdle()
 	effs := e.effects(start.Run.ID)
-	if len(effs) != 1 || effs[0].Status != store.EffectDiusulkan || effs[0].Tool != "potong_klip" {
+	if len(effs) != 1 || effs[0].Status != store.EffectDiusulkan || effs[0].Tool != "ulangi_transkrip" {
 		t.Fatalf("usulan: %+v", effs)
-	}
-	if c, _ := e.st.GetClip(e.ctx, h1.ID); c.Status != "ready" {
-		t.Fatalf("klip berubah sebelum disetujui: %s", c.Status)
 	}
 	if _, err := e.r.Answer(e.ctx, e.pid, effs[0].ID, true); err != nil {
 		t.Fatal(err)
@@ -649,8 +646,8 @@ func TestApprovePotong(t *testing.T) {
 		t.Errorf("status usulan %s (%s)", effs[0].Status, effs[0].Result)
 	}
 	c, _ := e.st.GetClip(e.ctx, h1.ID)
-	if c.Status != "queued" {
-		t.Errorf("klip harus antre normalisasi ulang, status %s", c.Status)
+	if c.TranscriptStatus != store.TranscriptQueued {
+		t.Errorf("transkrip harus antri ulang, status %s", c.TranscriptStatus)
 	}
 	if e.queue.wakes.Load() == 0 {
 		t.Errorf("worker tidak dibangunkan")
@@ -661,15 +658,14 @@ func TestApprovePotong(t *testing.T) {
 }
 
 func TestRejectThenRepeat(t *testing.T) {
-	args := `{"klip":"H1","buang_akhir":2}`
+	args := `{"klip":"H1"}`
 	e := newEnv(t, testLimits(),
-		calls(tc{"potong_klip", args}),
+		calls(tc{"ulangi_transkrip", args}),
 		func(_ context.Context, msgs []ai.AgentMessage, _ []ai.ToolDef) (ai.AgentReply, error) {
 			if c := lastToolContent(msgs); !strings.Contains(c, "Pengguna menolak usulan ini") {
 				t.Errorf("hasil penolakan: %q", c)
 			}
-			// Argumen mentah berbeda, usulan hasil prepare sama.
-			return calls(tc{"potong_klip", `{"klip":"h1","buang_akhir":"2,0 dtk"}`})(context.Background(), nil, nil)
+			return calls(tc{"ulangi_transkrip", `{"klip":" h1 "}`})(context.Background(), nil, nil)
 		},
 		func(_ context.Context, msgs []ai.AgentMessage, _ []ai.ToolDef) (ai.AgentReply, error) {
 			if c := lastToolContent(msgs); !strings.Contains(c, "sudah ditolak pengguna") {
@@ -678,7 +674,7 @@ func TestRejectThenRepeat(t *testing.T) {
 			return ai.AgentReply{Content: "Baik, tidak jadi."}, nil
 		})
 	e.addClip(store.SegmentHook, 10)
-	start := e.send("potong akhir H1")
+	start := e.send("ulangi H1")
 	e.waitRun(start.Run.ID, store.RunMenunggu)
 	effs := e.effects(start.Run.ID)
 	if _, err := e.r.Answer(e.ctx, e.pid, effs[0].ID, false); err != nil {
@@ -694,15 +690,15 @@ func TestRejectThenRepeat(t *testing.T) {
 func TestProposalLimit(t *testing.T) {
 	e := newEnv(t, testLimits(),
 		calls(
-			tc{"potong_klip", `{"klip":"H1","buang_awal":1}`},
-			tc{"potong_klip", `{"klip":"B1","buang_awal":1}`},
-			tc{"potong_klip", `{"klip":"C1","buang_awal":1}`},
-			tc{"potong_klip", `{"klip":"H1","buang_akhir":1}`},
+			tc{"ulangi_transkrip", `{"klip":"H1"}`},
+			tc{"ulangi_transkrip", `{"klip":"B1"}`},
+			tc{"ulangi_transkrip", `{"klip":"C1"}`},
+			tc{"susun_draf", draftCall("Draf", "H1", "B1")},
 		))
 	e.addClip(store.SegmentHook, 10)
 	e.addClip(store.SegmentBody, 10)
 	e.addClip(store.SegmentCTA, 10)
-	start := e.send("potong semua")
+	start := e.send("ulangi semua")
 	e.waitRun(start.Run.ID, store.RunMenunggu)
 	e.waitIdle()
 	if n := len(e.effects(start.Run.ID)); n != 3 {
@@ -712,7 +708,6 @@ func TestProposalLimit(t *testing.T) {
 	if len(res) != 1 || !strings.Contains(res[0], "Batas 3 usulan per giliran tercapai.") {
 		t.Errorf("hasil: %q", res)
 	}
-	// Batalkan saat menunggu: semua usulan ikut batal.
 	if _, err := e.r.Cancel(e.ctx, e.pid, start.Run.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -746,7 +741,7 @@ func TestCancelRunning(t *testing.T) {
 }
 
 func TestAnswerOwnership(t *testing.T) {
-	e := newEnv(t, testLimits(), calls(tc{"potong_klip", `{"klip":"H1","buang_awal":1}`}))
+	e := newEnv(t, testLimits(), calls(tc{"ulangi_transkrip", `{"klip":"H1"}`}))
 	e.addClip(store.SegmentHook, 10)
 	start := e.send("potong")
 	e.waitRun(start.Run.ID, store.RunMenunggu)
@@ -788,24 +783,22 @@ func TestShutdown(t *testing.T) {
 }
 
 func TestBasisChanged(t *testing.T) {
-	e := newEnv(t, testLimits(), calls(tc{"potong_klip", `{"klip":"H1","buang_awal":1}`}), answer("Klip berubah."))
+	e := newEnv(t, testLimits(), calls(tc{"ubah_transkrip", `{"klip":"H1","baris":[{"nomor":1,"teks":"baru"}]}`}), answer("Transkrip berubah."))
 	h1 := e.addClip(store.SegmentHook, 10)
-	start := e.send("potong")
+	e.transcribeAll("halo")
+	start := e.send("ubah transkrip")
 	e.waitRun(start.Run.ID, store.RunMenunggu)
-	// Pengguna mengubah klip lewat UI sebelum menyetujui.
-	c, _ := e.st.GetClip(e.ctx, h1.ID)
-	edit := store.ClipEdit{Start: c.EditStart, End: c.EditEnd, GainDB: 3}
-	if _, _, err := e.st.SetClipEdit(e.ctx, h1.ID, edit, c.Basis()); err != nil {
+	e.waitIdle()
+	if _, err := e.st.EditTranscript(e.ctx, h1.ID, []string{"diubah dari UI"}); err != nil {
 		t.Fatal(err)
 	}
-	e.finishQueued(10)
 	eff := e.effects(start.Run.ID)[0]
 	if _, err := e.r.Answer(e.ctx, e.pid, eff.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	e.waitRun(start.Run.ID, store.RunSelesai)
 	eff = e.effects(start.Run.ID)[0]
-	if eff.Status != store.EffectGagal || !strings.Contains(eff.Result, "Klip berubah sejak usulan dibuat") {
+	if eff.Status != store.EffectGagal || !strings.Contains(eff.Result, "berubah sejak usulan dibuat") {
 		t.Errorf("usulan %s %q", eff.Status, eff.Result)
 	}
 }
@@ -823,57 +816,6 @@ func TestProjectDeleted(t *testing.T) {
 	e.waitIdle()
 	if _, err := e.st.GetRun(e.ctx, start.Run.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("giliran harus ikut terhapus: %v", err)
-	}
-}
-
-func TestRenderDryRun(t *testing.T) {
-	e := newEnv(t, testLimits(), calls(tc{"render_kombinasi", `{"kombinasi":["H1-B1-C1"]}`}))
-	e.addClip(store.SegmentHook, 10)
-	e.addClip(store.SegmentBody, 10)
-	e.addClip(store.SegmentCTA, 10)
-	e.rend.out = RenderOutcome{Total: 1, Combos: 1, Queued: 1, OrderHash: "abc"}
-	start := e.send("render terbaik")
-	run := e.waitRun(start.Run.ID, store.RunMenunggu, store.RunGagal)
-	if run.Status != store.RunMenunggu {
-		t.Fatalf("hasil: %q", e.toolResults(start.Run.ID))
-	}
-	e.rend.mu.Lock()
-	reqs := append([]RenderRequest(nil), e.rend.req...)
-	e.rend.mu.Unlock()
-	if len(reqs) != 1 || !reqs[0].DryRun || len(reqs[0].Keys) != 1 {
-		t.Fatalf("permintaan render: %+v", reqs)
-	}
-	effs := e.effects(start.Run.ID)
-	if len(effs) != 1 || effs[0].Tool != "render_kombinasi" {
-		t.Fatalf("usulan: %+v", effs)
-	}
-	st, err := LoadState(e.ctx, e.st, e.pid, 0, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := json.Marshal(st)
-	if strings.Contains(string(b), "basis") || strings.Contains(string(b), "order_hash") {
-		t.Errorf("State membocorkan basis: %s", b)
-	}
-}
-
-func TestRenderAfterClipEditSameTurn(t *testing.T) {
-	e := newEnv(t, testLimits(),
-		calls(tc{"potong_klip", `{"klip":"H1","buang_awal":1}`}, tc{"render_kombinasi", `{"kombinasi":"H1-B1-C1"}`}))
-	e.addClip(store.SegmentHook, 10)
-	e.addClip(store.SegmentBody, 10)
-	e.addClip(store.SegmentCTA, 10)
-	e.rend.out = RenderOutcome{Total: 1, Combos: 1, Queued: 1}
-	start := e.send("potong lalu render")
-	e.waitRun(start.Run.ID, store.RunMenunggu)
-	e.waitIdle()
-	effs := e.effects(start.Run.ID)
-	if len(effs) != 1 || effs[0].Tool != "potong_klip" {
-		t.Fatalf("usulan: %+v", effs)
-	}
-	res := e.toolResults(start.Run.ID)
-	if len(res) != 1 || !strings.HasPrefix(res[0], "Argumen tidak valid: Render setelah potongan selesai diproses.") {
-		t.Errorf("render harus ditolak: %q", res)
 	}
 }
 
@@ -951,9 +893,7 @@ func TestPromptSync(t *testing.T) {
 
 // promptWords adalah kata ber-garis-bawah di SystemPrompt yang bukan nama alat.
 var promptWords = map[string]bool{
-	"belum_dinilai": true, "tidak_dinilai": true, "tak_dinilai": true, "gagal_dinilai": true,
-	"cek_dulu": true, "keadaan_proyek": true, "testimoni_rina": true,
-	"buang_awal": true, "buang_akhir": true,
+	"keadaan_proyek": true, "testimoni_rina": true, "teks_layar": true,
 }
 
 func TestSanitize(t *testing.T) {
@@ -1111,7 +1051,7 @@ func TestHeldDraftShown(t *testing.T) {
 func TestHeldDraftAfterCard(t *testing.T) {
 	bad := tc{"susun_draf", draftCall("Draf", "H1", "B1")}
 	same := draftsCall(draftCall("Versi A", "H1", "B2"), draftCall("Versi B", "H2", "B2"))
-	cut := tc{"potong_klip", `{"klip":"H2","buang_awal":1}`}
+	retry := tc{"ulangi_transkrip", `{"klip":"H2"}`}
 	one := reviewLimits()
 	one.MaxSteps = 4
 	for name, tt := range map[string]struct {
@@ -1122,12 +1062,12 @@ func TestHeldDraftAfterCard(t *testing.T) {
 		warns  []string
 		calls  int
 	}{
-		"draf lalu potong":       {reviewLimits(), []step{calls(bad, cut), aiError}, false, []string{"potong_klip", "susun_draf"}, []string{"Segmen 1: "}, 2},
-		"potong lalu draf":       {reviewLimits(), []step{calls(cut, bad), aiError}, true, []string{"potong_klip", "susun_draf"}, []string{"Segmen 1: "}, 2},
-		"potong di ronde lain":   {reviewLimits(), []step{calls(bad), calls(cut), aiError}, true, []string{"potong_klip", "susun_draf"}, []string{"Segmen 1: "}, 3},
-		"langkah habis":          {one, []step{calls(bad), calls(tc{"lihat_klip", `{"klip":"H1"}`}, tc{"lihat_klip", `{"klip":"B1"}`}, cut)}, false, []string{"potong_klip", "susun_draf"}, []string{"Segmen 1: "}, 2},
-		"dikirim ulang":          {reviewLimits(), []step{calls(bad, cut), calls(bad)}, false, []string{"potong_klip", "susun_draf"}, []string{"Segmen 1: "}, 2},
-		"dua draf ditahan":       {reviewLimits(), []step{calls(same, bad, cut), aiError}, false, []string{"potong_klip", "susun_alternatif", "susun_draf"}, []string{"Versi 1 dan 2 hampir sama", "Segmen 1: "}, 2},
+		"draf lalu ulangi":       {reviewLimits(), []step{calls(bad, retry), aiError}, false, []string{"ulangi_transkrip", "susun_draf"}, []string{"Segmen 1: "}, 2},
+		"ulangi lalu draf":       {reviewLimits(), []step{calls(retry, bad), aiError}, true, []string{"ulangi_transkrip", "susun_draf"}, []string{"Segmen 1: "}, 2},
+		"ulangi di ronde lain":   {reviewLimits(), []step{calls(bad), calls(retry), aiError}, true, []string{"ulangi_transkrip", "susun_draf"}, []string{"Segmen 1: "}, 3},
+		"langkah habis":          {one, []step{calls(bad), calls(tc{"lihat_klip", `{"klip":"H1"}`}, tc{"lihat_klip", `{"klip":"B1"}`}, retry)}, false, []string{"ulangi_transkrip", "susun_draf"}, []string{"Segmen 1: "}, 2},
+		"dikirim ulang":          {reviewLimits(), []step{calls(bad, retry), calls(bad)}, false, []string{"ulangi_transkrip", "susun_draf"}, []string{"Segmen 1: "}, 2},
+		"dua draf ditahan":       {reviewLimits(), []step{calls(same, bad, retry), aiError}, false, []string{"ulangi_transkrip", "susun_alternatif", "susun_draf"}, []string{"Versi 1 dan 2 hampir sama", "Segmen 1: "}, 2},
 		"draf lain sudah tampil": {reviewLimits(), []step{calls(bad, tc{"susun_draf", draftCall("Draf", "H1", "B2")}), aiError}, false, []string{"susun_draf", "susun_draf"}, []string{"Segmen 1: "}, 2},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1171,15 +1111,15 @@ func TestHeldDraftAfterCard(t *testing.T) {
 
 func TestHeldDraftsInOneRound(t *testing.T) {
 	a, b := tc{"susun_draf", draftCall("Draf A", "H1", "B1")}, tc{"susun_draf", draftCall("Draf B", "H2", "B1")}
-	cut := func(label string) tc { return tc{"potong_klip", fmt.Sprintf(`{"klip":%q,"buang_awal":1}`, label)} }
+	retry := func(label string) tc { return tc{"ulangi_transkrip", fmt.Sprintf(`{"klip":%q}`, label)} }
 	for name, tt := range map[string]struct {
 		script []step
 		held   int
 		cards  [][]string
 	}{
 		"dua draf":       {[]step{calls(a, b), aiError}, 2, [][]string{{"susun_draf", "susun_draf"}}},
-		"batas usulan":   {[]step{calls(a, cut("H1"), cut("H2"), cut("B2")), aiError}, 1, [][]string{{"potong_klip", "potong_klip"}, {"susun_draf"}}},
-		"dua lalu batas": {[]step{calls(a, b, cut("H2"), cut("B2")), aiError}, 2, [][]string{{"potong_klip"}, {"susun_draf", "susun_draf"}}},
+		"batas usulan":   {[]step{calls(a, retry("H1"), retry("H2"), retry("B2")), aiError}, 1, [][]string{{"ulangi_transkrip", "ulangi_transkrip"}, {"susun_draf"}}},
+		"dua lalu batas": {[]step{calls(a, b, retry("H2"), retry("B2")), aiError}, 2, [][]string{{"ulangi_transkrip"}, {"susun_draf", "susun_draf"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e, _ := reviewEnv(t, reviewLimits(), append(tt.script, answer("Selesai."))...)
@@ -1224,15 +1164,28 @@ func TestHeldDraftClipChanged(t *testing.T) {
 	for name, tt := range map[string]struct {
 		label string
 		cards int
-	}{"klip draf dipotong": {"H1", 1}, "klip lain dipotong": {"H2", 2}} {
+	}{"klip draf diubah": {"H1", 1}, "klip lain diubah": {"H2", 2}} {
 		t.Run(name, func(t *testing.T) {
 			var e *env
-			e, _ = reviewEnv(t, reviewLimits(), calls(bad, tc{"potong_klip", fmt.Sprintf(`{"klip":%q,"buang_awal":1}`, tt.label)}),
+			e, _ = reviewEnv(t, reviewLimits(), calls(bad, tc{"ulangi_transkrip", fmt.Sprintf(`{"klip":%q}`, tt.label)}),
 				func(ctx context.Context, msgs []ai.AgentMessage, tools []ai.ToolDef) (ai.AgentReply, error) {
+					clips, err := e.st.ListClips(e.ctx, e.pid)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, c := range clips {
+						if c.Label == tt.label {
+							if _, _, err := e.st.SetClipEdit(e.ctx, c.ID, store.ClipEdit{GainDB: 2}, c.Basis()); err != nil {
+								t.Fatal(err)
+							}
+							break
+						}
+					}
 					e.finishQueued(2)
-					return aiError(ctx, msgs, tools)
-				})
-			run := e.send("susun draf lalu potong").Run.ID
+					return calls(tc{"lihat_klip", `{"klip":"H1"}`})(ctx, msgs, tools)
+				},
+				aiError)
+			run := e.send("susun draf lalu ulangi").Run.ID
 			e.waitRun(run, store.RunMenunggu)
 			e.waitIdle()
 			if _, err := e.r.Answer(e.ctx, e.pid, e.effects(run)[0].ID, true); err != nil {

@@ -276,13 +276,18 @@ func (s *Store) EditTranscript(ctx context.Context, id int64, texts []string) (C
 // yang sedang dirender tetap "rendering"; render_rev yang naik membuat
 // FinishOutput mengantrikannya lagi.
 func rerenderSubtitledOutputs(ctx context.Context, q querier, clipID int64) error {
-	_, err := q.ExecContext(ctx, `
+	pos, err := nextQueuePos(ctx, q)
+	if err != nil {
+		return err
+	}
+	_, err = q.ExecContext(ctx, `
 		UPDATE outputs SET render_rev = render_rev + 1,
+			queue_pos = ?,
 			status = CASE WHEN status = 'rendering' THEN 'rendering' ELSE 'queued' END,
 			attempts = CASE WHEN status = 'failed' THEN 0 ELSE attempts END,
 			error = '', updated_at = `+nowSQL+`
 		WHERE subtitles AND status IN ('done', 'rendering', 'failed')
-			AND ? IN (hook_clip_id, body_clip_id, cta_clip_id)`, clipID)
+			AND ? IN (hook_clip_id, body_clip_id, cta_clip_id)`, pos, clipID)
 	if err != nil {
 		return fmt.Errorf("mengantrikan ulang output bersubtitle: %w", err)
 	}

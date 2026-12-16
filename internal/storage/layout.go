@@ -88,6 +88,10 @@ func (l Layout) Output(projectID, outputID int64) string {
 	return filepath.Join(l.ProjectDir(projectID), "outputs", strconv.FormatInt(outputID, 10)+".mp4")
 }
 
+func (l Layout) WatermarkLogo(projectID int64) string {
+	return filepath.Join(l.ProjectDir(projectID), "watermark.png")
+}
+
 // tempDirs adalah subfolder proyek yang bisa berisi sisa file sementara:
 // klip hasil normalisasi (.mp4.{acak}.tmp, .card.jpg.{acak}.tmp, subtitle)
 // dan output render (.mp4.{acak}.tmp beserta daftar concat-nya).
@@ -122,6 +126,18 @@ func (l Layout) RemoveTemps() (int, error) {
 				removed++
 			}
 		}
+		if entries, rerr := os.ReadDir(filepath.Join(l.Root, "projects", p.Name())); rerr == nil {
+			for _, e := range entries {
+				name := e.Name()
+				if e.Type().IsRegular() && strings.HasPrefix(name, "watermark.png.") && strings.HasSuffix(name, ".tmp") {
+					if err := os.Remove(filepath.Join(l.Root, "projects", p.Name(), name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+						errs = append(errs, err)
+					} else {
+						removed++
+					}
+				}
+			}
+		}
 		for _, sub := range tempDirs {
 			dir := filepath.Join(l.Root, "projects", p.Name(), sub)
 			entries, err := os.ReadDir(dir)
@@ -145,7 +161,11 @@ func (l Layout) RemoveTemps() (int, error) {
 }
 
 func isTempName(name string) bool {
-	return strings.HasSuffix(name, ".tmp") || (strings.HasPrefix(name, "concat-") && strings.HasSuffix(name, ".txt"))
+	return strings.HasSuffix(name, ".tmp") ||
+		strings.HasSuffix(name, ".tmp.ass") ||
+		strings.HasSuffix(name, ".tmp.filters") ||
+		strings.HasSuffix(name, ".stt.flac") ||
+		(strings.HasPrefix(name, "concat-") && strings.HasSuffix(name, ".txt"))
 }
 
 // RemoveOrphanProjects menghapus folder projects/{id} yang proyeknya sudah

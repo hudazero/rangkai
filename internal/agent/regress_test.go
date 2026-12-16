@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"rangkai/internal/ai"
-	"rangkai/internal/media"
 	"rangkai/internal/store"
 	"rangkai/internal/subtitle"
 )
@@ -233,53 +232,16 @@ func TestRetryTranscriptUnchanged(t *testing.T) {
 	}
 }
 
-// Durasi klip dibulatkan ke frame (10,02 dtk @30fps → 10,033 dtk): buang_akhir
-// 0 tidak boleh ditolak karena ujungnya tampak melewati file asli.
-func TestPlanCutFrameRounding(t *testing.T) {
-	e := newEnv(t, testLimits())
-	h := e.addClip(store.SegmentHook, 10)
-	snap, err := e.r.loadSnapshot(e.ctx, e.pid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tcx := &toolCtx{r: e.r, snap: snap, pid: e.pid}
-	const src = 10.02
-	for _, pl := range []media.Plan{{Start: 0, Duration: src}, {Start: 1, Duration: 9.02}} {
-		c := h
-		c.SrcDuration = src
-		c.DurationSec = pl.OutputDuration(src, 30)
-		c.TrimStartSec = pl.Start
-		c.TrimEndSec = pl.TrimEnd(src)
-		if c.TrimStartSec+c.DurationSec <= src {
-			t.Fatalf("prasyarat: durasi %v tidak dibulatkan ke atas", c.DurationSec)
-		}
-		out, err := planCut(e.ctx, tcx, c, 0.5, 0)
-		if err != nil {
-			t.Fatalf("plan %+v: buang_awal 0,5 ditolak: %v", pl, err)
-		}
-		if *out.args.Start != pl.Start+0.5 || *out.args.End != src {
-			t.Errorf("plan %+v: jendela %v–%v", pl, *out.args.Start, *out.args.End)
-		}
-		_, err = planCut(e.ctx, tcx, c, 0, -0.5)
-		if err == nil || strings.Contains(err.Error(), "−-") || !strings.Contains(err.Error(), "−0,00") {
-			t.Errorf("plan %+v: buang_akhir −0,5: %v", pl, err)
-		}
-	}
-}
-
-// Usulan yang ditutup karena pengguna mengirim pesan baru (replace_pending)
-// tidak punya pesan tool: riwayat giliran berikutnya harus memakai hasil
-// usulan itu, bukan "langkah terputus" (K7, K20).
 func TestHistoryReplacedProposalResult(t *testing.T) {
 	var got []ai.AgentMessage
 	e := newEnv(t, testLimits(),
-		calls(tc{"potong_klip", `{"klip":"H1","buang_awal":1}`}),
+		calls(tc{"ulangi_transkrip", `{"klip":"H1"}`}),
 		func(_ context.Context, msgs []ai.AgentMessage, _ []ai.ToolDef) (ai.AgentReply, error) {
 			got = msgs
 			return ai.AgentReply{Content: "Oke."}, nil
 		})
 	e.addClip(store.SegmentHook, 10)
-	first := e.send("potong H1")
+	first := e.send("ulangi H1")
 	e.waitRun(first.Run.ID, store.RunMenunggu)
 	e.waitIdle()
 	second, err := e.r.Send(e.ctx, e.pid, "lupakan, ringkas saja", true)
@@ -295,7 +257,7 @@ func TestHistoryReplacedProposalResult(t *testing.T) {
 		t.Fatal("permintaan kedua tidak tercatat")
 	}
 	checkPairs(t, got[1:])
-	res := toolPairs(t, got)[`{"klip":"H1","buang_awal":1}`]
+	res := toolPairs(t, got)[`{"klip":"H1"}`]
 	if res != "Dibatalkan karena pengguna mengirim pesan baru." {
 		t.Errorf("hasil usulan di riwayat: %q", res)
 	}

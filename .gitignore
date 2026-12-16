@@ -7,3 +7,4 @@
 
 # Rahasia lokal (API key, dll.)
 .env
+/.claude/

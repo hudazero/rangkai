@@ -33,8 +33,9 @@ var cardPoints = [4]float64{0.12, 0.37, 0.62, 0.87}
 const cardCellWidth = 256 // lebar satu sel, tinggi mengikuti rasio klip
 
 const (
-	visionCellSize   = 384
-	visionSceneDelta = 32
+	visionCellSize      = 540
+	visionSceneDelta    = 32
+	maxVisionVideoBytes = 4 << 20
 )
 
 func frameTime(at, dur float64, fps int) float64 {
@@ -82,6 +83,41 @@ func (t Tools) VisionSheet(ctx context.Context, in string, dur float64, fps int,
 	return data, times, err
 }
 
+func (t Tools) VisionVideo(ctx context.Context, in string, dur float64) ([]byte, error) {
+	if !(dur > 0) {
+		return nil, errNoDuration
+	}
+	fps := "4"
+	if dur > 40 {
+		fps = "1"
+	} else if dur > 20 {
+		fps = "2"
+	}
+	args := []string{
+		"-hide_banner", "-nostdin", "-v", "error",
+		"-threads", "2",
+		"-t", "45",
+		"-i", in,
+		"-vf", "fps=" + fps + ",scale=540:960:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+		"-an",
+		"-c:v", "libx264",
+		"-preset", "veryfast",
+		"-crf", "25",
+		"-pix_fmt", "yuv420p",
+		"-movflags", "+frag_keyframe+empty_moov",
+		"-f", "mp4",
+		"-",
+	}
+	data, err := run(ctx, t.FFmpeg, args...)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 || len(data) > maxVisionVideoBytes {
+		return nil, errors.New("ukuran video cuplikan tidak valid")
+	}
+	return data, nil
+}
+
 func sheetInput(args []string, graph *strings.Builder, id int, path string, at float64, size int) []string {
 	fmt.Fprintf(graph, "[%d:v:0]trim=end_frame=1,setpts=PTS-STARTPTS,scale=%d:%d:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[v%d];", id, size, size, id)
 	return append(args, "-threads", "1", "-ss", strconv.FormatFloat(math.Floor(at*1e6)/1e6, 'f', 6, 64), "-i", path)
@@ -109,7 +145,7 @@ func (t Tools) encodeSheet(ctx context.Context, args []string, graph, out string
 	if err != nil {
 		return nil, err
 	}
-	if len(data) == 0 || len(data) > 1<<20 {
+	if len(data) == 0 || len(data) > 2<<20 {
 		return nil, errors.New("ukuran gambar cuplikan tidak valid")
 	}
 	return data, nil

@@ -12,11 +12,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"rangkai/internal/ai"
-	"rangkai/internal/score"
 	"rangkai/internal/store"
 )
 
@@ -291,12 +289,6 @@ func normRef(s string) string {
 	return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(s), " ", ""))
 }
 
-// normCombo menyeragamkan label kombinasi.
-func normCombo(s string) string {
-	s = normRef(s)
-	return strings.NewReplacer("–", "-", "—", "-", "_", "-").Replace(s)
-}
-
 // ---- resolusi ----
 
 var clipLabelRe = regexp.MustCompile(`^[HBC][0-9]{1,3}$`)
@@ -382,108 +374,6 @@ func oneClip(s *snapshot, refs flexList) (store.Clip, error) {
 		return store.Clip{}, argErr("Isi tepat satu klip (label seperti C2).")
 	}
 	return resolveClip(s, refs[0])
-}
-
-// resolveCombo mencari kombinasi yang direncanakan dari labelnya.
-func resolveCombo(s *snapshot, ref string) (score.ComboRef, error) {
-	r := normCombo(ref)
-	shown := sanitize(r, 40)
-	for _, c := range s.planned {
-		if normCombo(c.Label) == r {
-			return c, nil
-		}
-	}
-	byID := s.byID()
-	for _, c := range score.Combos(s.clips, nil) {
-		if normCombo(c.Label) != r {
-			continue
-		}
-		var why []string
-		for _, id := range c.ClipIDs {
-			cl := byID[id]
-			switch {
-			case cl.Status == store.ClipFailed:
-				why = append(why, "klip "+cl.Label+" gagal")
-			case cl.DuplicateOf != nil:
-				why = append(why, "klip "+cl.Label+" duplikat")
-			}
-		}
-		if len(why) == 0 {
-			why = append(why, "ada klip yang belum siap")
-		}
-		return score.ComboRef{}, argErr("Kombinasi %s tidak bisa dipakai: %s.", shown, strings.Join(why, ", "))
-	}
-	return score.ComboRef{}, argErr("Kombinasi %s tidak ada.", shown)
-}
-
-// outputLine menulis "#31 H1-B2-C1 selesai simpan usang".
-func outputLine(o store.Output, live map[string]bool) string {
-	l := fmt.Sprintf("#%d %s %s %s", o.ID, sanitize(o.Label, 40), wordOutput(o.Status), wordPick(o.Pick))
-	if o.StaleCombo(live) {
-		l += " usang"
-	}
-	return l
-}
-
-// resolveOutput mencari video dari #id atau label.
-func resolveOutput(s *snapshot, ref string) (store.Output, error) {
-	r := normCombo(ref)
-	shown := sanitize(r, 40)
-	if strings.HasPrefix(r, "#") {
-		id, err := strconv.ParseInt(r[1:], 10, 64)
-		if err == nil {
-			for _, o := range s.outputs {
-				if o.ID == id {
-					return o, nil
-				}
-			}
-		}
-		return store.Output{}, argErr("Video %s tidak ada.", shown)
-	}
-	var found []store.Output
-	for _, o := range s.outputs {
-		if normCombo(o.Label) == r {
-			found = append(found, o)
-		}
-	}
-	switch len(found) {
-	case 0:
-		return store.Output{}, argErr("Video %s tidak ada.", shown)
-	case 1:
-		return found[0], nil
-	}
-	live := liveKeys(s.clips)
-	lines := []string{fmt.Sprintf("Label %s dimiliki lebih dari satu video; pakai #id:", shown)}
-	for _, o := range found {
-		lines = append(lines, outputLine(o, live))
-	}
-	return store.Output{}, &argError{strings.Join(lines, "\n")}
-}
-
-// requireOutputIDs menolak rujukan video selain #id.
-func requireOutputIDs(s *snapshot, refs []string) error {
-	live := liveKeys(s.clips)
-	var lines []string
-	for _, ref := range refs {
-		r := normCombo(ref)
-		if strings.HasPrefix(r, "#") {
-			continue
-		}
-		n := len(lines)
-		for _, o := range s.outputs {
-			if normCombo(o.Label) == r {
-				lines = append(lines, outputLine(o, live))
-			}
-		}
-		if len(lines) == n {
-			lines = append(lines, fmt.Sprintf("Video %s tidak ada.", sanitize(r, 40)))
-		}
-	}
-	if len(lines) == 0 {
-		return nil
-	}
-	return argErr("Untuk menandai buang, pakai #id video (label bisa dimiliki lebih dari satu video). Yang cocok:\n%s",
-		strings.Join(lines, "\n"))
 }
 
 // ---- hasil ----
@@ -579,147 +469,6 @@ func clipLabel(prefix string) func(json.RawMessage) string {
 		}
 		return prefix + " " + shortList(refs)
 	}
-}
-
-// ---- eksekusi aksi klip ----
-
-// clipEditArgs adalah argumen kanonik potong_klip, buang_tepi_visual,
-// atur_volume, dan kembalikan_potongan.
-type clipEditArgs struct {
-	ClipID int64           `json:"clip_id"`
-	Start  *float64        `json:"start"`
-	End    *float64        `json:"end"`
-	GainDB float64         `json:"gain_db"`
-	Bagian string          `json:"bagian,omitempty"`
-	Basis  store.ClipBasis `json:"basis"`
-}
-
-// executeClipEdit adalah execute bersama keempat aksi klip.
-func executeClipEdit(ctx context.Context, tc *toolCtx, eff store.AgentEffect) (result, error) {
-	var a clipEditArgs
-	if err := json.Unmarshal(eff.Args, &a); err != nil {
-		return result{}, fmt.Errorf("argumen usulan rusak: %w", err)
-	}
-	return applyClipEdit(ctx, tc, a)
-}
-
-// applyClipEdit menjalankan SetClipEdit lalu (bila bisa) menunggu klip
-// selesai dinormalisasi ulang (§6.2).
-func applyClipEdit(ctx context.Context, tc *toolCtx, a clipEditArgs) (result, error) {
-	r := tc.r
-	st := r.d.Store
-	wctx := context.WithoutCancel(ctx)
-	c, out, err := st.SetClipEdit(wctx, a.ClipID, store.ClipEdit{Start: a.Start, End: a.End, GainDB: a.GainDB}, a.Basis)
-	switch {
-	case errors.Is(err, store.ErrClipBusy):
-		return result{Text: "Klip sedang diupload atau diproses; coba lagi setelah selesai."}, nil
-	case errors.Is(err, store.ErrClipChanged):
-		return result{Text: "Klip berubah sejak usulan dibuat; minta usulan baru."}, nil
-	case errors.Is(err, store.ErrNotFound):
-		return result{Text: "Klip sudah dihapus."}, nil
-	case err != nil:
-		return result{}, err
-	}
-	if r.d.Queue != nil {
-		r.d.Queue.Wake()
-	}
-	if tc.t != nil {
-		tc.t.emitSegarkan()
-	}
-	label := c.Label
-	saved := result{OK: true, Refresh: true,
-		Text: fmt.Sprintf("Perubahan tersimpan. %s masih antri/diproses; hasil akhirnya terlihat di halaman proyek.", label)}
-	if r.lim.ClipWait <= 0 {
-		return saved, nil
-	}
-	if busy, err := r.workerBusy(wctx, tc.pid, c.ID); err != nil {
-		return result{}, err
-	} else if busy {
-		return result{OK: true, Refresh: true,
-			Text: "Potongan tersimpan dan diantrikan; akan diproses sesudah render yang sedang berjalan."}, nil
-	}
-
-	start := time.Now()
-	if tc.t != nil {
-		tc.t.emitStep(fmt.Sprintf("eff%d", tc.effectID), tc.t.lastTool, "Menunggu "+label+" selesai diproses", "berjalan", nil, "", 0)
-		defer func() { tc.t.waited += time.Since(start) }()
-	}
-	deadline := time.NewTimer(r.lim.ClipWait)
-	defer deadline.Stop()
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return result{OK: true, Refresh: true, Text: "Aksi dijalankan; pemantauan dihentikan."}, nil
-		case <-deadline.C:
-			return saved, nil
-		case <-tick.C:
-		}
-		now, err := st.GetClip(wctx, c.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			return result{Text: "Klip sudah dihapus.", Refresh: true}, nil
-		}
-		if err != nil {
-			return result{}, err
-		}
-		switch now.Status {
-		case store.ClipReady:
-			return result{OK: true, Refresh: true, Text: editDoneText(now, a.Basis, out)}, nil
-		case store.ClipFailed:
-			return result{Refresh: true, Text: fmt.Sprintf(
-				"%s gagal diproses setelah diubah: %s. Potongan bisa dikembalikan dengan kembalikan_potongan.",
-				label, wrapData("error "+label, now.Error, 300))}, nil
-		}
-	}
-}
-
-// editDoneText menulis laporan aksi klip yang selesai diproses.
-func editDoneText(c store.Clip, basis store.ClipBasis, out store.ClipEditOutcome) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Selesai. %s: durasi %s → %s. Bagian file asli: %s–%s dtk. Volume tambahan %s. Transkrip: %s.",
-		c.Label, fmtNum(basis.DurationSec, 2), fmtSec(c.DurationSec),
-		fmtNum(c.TrimStartSec, 2), fmtNum(c.TrimStartSec+c.DurationSec, 2), fmtDB(c.EditGainDB),
-		wordTranscript(c.TranscriptStatus))
-	if out.Requeued > 0 {
-		fmt.Fprintf(&b, " Video diantrikan render ulang: %d", out.Requeued)
-		if out.Kept > 0 {
-			fmt.Fprintf(&b, " (%d di antaranya bertanda simpan; sementara tampil 'Dirender ulang' di grid)", out.Kept)
-		} else {
-			b.WriteString(" (sementara tampil 'Dirender ulang' di grid)")
-		}
-		b.WriteString(".")
-	}
-	if out.Rendering > 0 {
-		fmt.Fprintf(&b, " Video yang sedang dirender dan akan diulang: %d.", out.Rendering)
-	}
-	return b.String()
-}
-
-// workerBusy: worker sedang mengerjakan pekerjaan panjang sehingga menunggu
-// klip tidak ada gunanya.
-func (r *Runner) workerBusy(ctx context.Context, projectID, clipID int64) (bool, error) {
-	if r.d.Queue != nil && r.d.Queue.Paused() != "" {
-		return true, nil
-	}
-	n, err := r.d.Store.CountOutputsByStatus(ctx, store.OutputRendering)
-	if err != nil {
-		return false, err
-	}
-	if n > 0 {
-		return true, nil
-	}
-	clips, err := r.d.Store.ListClips(ctx, projectID)
-	if err != nil {
-		return false, err
-	}
-	other := 0
-	for _, c := range clips {
-		if c.ID != clipID && (c.Status == store.ClipQueued || c.Status == store.ClipProcessing) {
-			other++
-		}
-	}
-	return other > 3, nil
 }
 
 // canonicalJSON menulis ulang JSON dengan kunci terurut dan tanpa spasi.

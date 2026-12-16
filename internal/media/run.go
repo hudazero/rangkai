@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // maxErrText membatasi panjang pesan error dari stderr ffmpeg.
@@ -42,6 +43,7 @@ func runIn(ctx context.Context, dir, program string, args ...string) ([]byte, er
 func runOutputIn(ctx context.Context, dir, program string, args ...string) (stdout, stderr []byte, err error) {
 	cmd := exec.CommandContext(ctx, program, args...)
 	cmd.Dir = dir
+	cmd.WaitDelay = 5 * time.Second
 	var out, errOut bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut

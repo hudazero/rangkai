@@ -1,11 +1,24 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
+	"io"
+	"math"
 	"net/http"
+	"os"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"rangkai/internal/agent"
@@ -50,12 +63,12 @@ func (s *server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 }
 
 type createProjectRequest struct {
-	Name   string `json:"name"`
-	Width  int    `json:"width"`
-	Height int    `json:"height"`
-	FPS    int    `json:"fps"`
-	// TrimSilence default true bila tidak dikirim.
-	TrimSilence *bool `json:"trim_silence"`
+	Name        string `json:"name"`
+	Width       int    `json:"width"`
+	Height      int    `json:"height"`
+	FPS         int    `json:"fps"`
+	TrimSilence *bool  `json:"trim_silence"`
+	BriefID     *int64 `json:"brief_id"`
 }
 
 func (req createProjectRequest) validate() string {
@@ -87,9 +100,23 @@ func (s *server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.BriefID != nil {
+		if *req.BriefID < 1 {
+			s.writeError(w, http.StatusBadRequest, "Brief naskah tidak ditemukan.")
+			return
+		}
+		if _, err := s.Store.GetScriptBrief(r.Context(), *req.BriefID); errors.Is(err, store.ErrNotFound) {
+			s.writeError(w, http.StatusBadRequest, "Brief naskah tidak ditemukan.")
+			return
+		} else if err != nil {
+			s.writeStoreError(w, err, "")
+			return
+		}
+	}
+
 	trim := req.TrimSilence == nil || *req.TrimSilence
 	p, err := s.Store.CreateProject(r.Context(), store.NewProject{
-		Name: req.Name, Width: req.Width, Height: req.Height, FPS: req.FPS, TrimSilence: trim,
+		Name: req.Name, Width: req.Width, Height: req.Height, FPS: req.FPS, TrimSilence: trim, BriefID: req.BriefID,
 	})
 	if err != nil {
 		s.writeStoreError(w, err, "")
@@ -146,7 +173,7 @@ func (s *server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 	queuedCount, queuedNext := store.QueueStatus(outputs)
 	var reviews map[int64]score.Review
 	var vision *visionProgress
-	if s.ScoreVersion != "" && (arranged || project.DraftAIAt != nil) {
+	if s.ScoreVersion != "" && (arranged || project.DraftAIAt != nil || len(clips) > 0) {
 		reviews, vision = s.clipReviews(clips)
 	}
 	if sum != nil {
@@ -165,13 +192,36 @@ func (s *server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 	looksCtx, cancel := context.WithTimeout(ctx, similarWait)
 	similar := s.similarClips(looksCtx, id, clips)
 	cancel()
+	var matrixBrief any
+	if project.MatrixBrief != "" {
+		_ = json.Unmarshal([]byte(project.MatrixBrief), &matrixBrief)
+	}
+	var readyClips []store.Clip
+	for _, c := range clips {
+		if c.Status == store.ClipReady && c.DuplicateOf == nil && c.DurationSec > 0 {
+			readyClips = append(readyClips, c)
+		}
+	}
+	var scriptBrief *store.ScriptBrief
+	if project.BriefID != nil {
+		if b, berr := s.Store.GetScriptBrief(ctx, *project.BriefID); berr == nil {
+			scriptBrief = &b
+		}
+	}
+	_, matrixComposing := s.matrixComposing.Load(id)
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"project":          project,
+		"watermark_key":    project.WatermarkKey(),
+		"script_brief":     scriptBrief,
 		"clips":            clips,
+		"clip_timelines":   s.buildClipTimelines(clips),
 		"captions":         captions,
 		"similar":          similar,
 		"drafts":           drafts,
 		"draft_rank_limit": limit,
+		"clip_sig":         matrixClipSig(readyClips),
+		"matrix_brief":     matrixBrief,
+		"matrix_composing": matrixComposing,
 		"outputs":          res,
 		"queue_paused":     s.Worker.Paused(),
 		"stt_enabled":      s.STTEnabled,
@@ -268,6 +318,8 @@ func (s *server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 		release := s.Agent.CancelProject(id, 5*time.Second)
 		defer release()
 	}
+	s.cancelDraftRank(id, 5*time.Second)
+	s.cancelMatrixCompose(id, 5*time.Second)
 	// Penghapusan tidak ikut batal bila klien menutup tab di tengah jalan:
 	// giliran asisten sudah dihentikan, jadi proyek jangan tertinggal
 	// setengah jalan.
@@ -347,4 +399,337 @@ func itemID(it *combo.Item) *int64 {
 	}
 	id := it.ID
 	return &id
+}
+
+const maxWatermarkLogoBytes = 5 << 20
+
+type updateBrandingRequest struct {
+	WatermarkKind    string `json:"watermark_kind"`
+	WatermarkText    string `json:"watermark_text"`
+	WatermarkPos     string `json:"watermark_pos"`
+	WatermarkOpacity *int   `json:"watermark_opacity"`
+	BrandName        string `json:"brand_name"`
+	BrandProduct     string `json:"brand_product"`
+	BrandHashtags    string `json:"brand_hashtags"`
+}
+
+func cleanBrandingField(s string, maxLen int, stripASS bool) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		if stripASS && (r == '{' || r == '}' || r == '\\') {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if maxLen > 0 && utf8.RuneCountInString(s) > maxLen {
+		r := []rune(s)
+		return strings.TrimSpace(string(r[:maxLen]))
+	}
+	return s
+}
+
+func cleanBrandHashtags(raw string) string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r) || r == ',' || r == ';'
+	})
+	seen := make(map[string]bool)
+	var out []string
+	total := 0
+	for _, f := range fields {
+		tok := strings.TrimLeft(strings.TrimSpace(f), "#")
+		if tok == "" {
+			continue
+		}
+		tok = "#" + tok
+		low := strings.ToLower(tok)
+		if seen[low] {
+			continue
+		}
+		tLen := utf8.RuneCountInString(tok)
+		add := tLen
+		if len(out) > 0 {
+			add++
+		}
+		if total+add > 160 {
+			break
+		}
+		seen[low] = true
+		out = append(out, tok)
+		total += add
+	}
+	return strings.Join(out, " ")
+}
+
+func (s *server) handleUpdateProjectBranding(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.pathID(w, r)
+	if !ok {
+		return
+	}
+	var req updateBrandingRequest
+	if !s.decodeJSON(w, r, &req) {
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(req.WatermarkKind))
+	if kind == "" {
+		kind = "none"
+	}
+	switch kind {
+	case "none", "text", "logo":
+	default:
+		s.writeError(w, http.StatusBadRequest, "Jenis watermark harus none, text, atau logo.")
+		return
+	}
+	pos := strings.ToLower(strings.TrimSpace(req.WatermarkPos))
+	if pos == "" {
+		pos = "top-right"
+	}
+	switch pos {
+	case "top-left", "top-right", "bottom-left", "bottom-right":
+	default:
+		s.writeError(w, http.StatusBadRequest, "Posisi watermark tidak valid.")
+		return
+	}
+	opacity := 75
+	if req.WatermarkOpacity != nil {
+		if *req.WatermarkOpacity < 15 || *req.WatermarkOpacity > 100 {
+			s.writeError(w, http.StatusBadRequest, "Transparansi watermark harus antara 15% dan 100%.")
+			return
+		}
+		opacity = *req.WatermarkOpacity
+	}
+	wmText := cleanBrandingField(req.WatermarkText, 48, true)
+	if kind == "text" && wmText == "" {
+		kind = "none"
+	}
+	updated, err := s.Store.UpdateProjectBranding(r.Context(), id, store.ProjectBranding{
+		WatermarkKind:    kind,
+		WatermarkText:    wmText,
+		WatermarkPos:     pos,
+		WatermarkOpacity: opacity,
+		BrandName:        cleanBrandingField(req.BrandName, 60, false),
+		BrandProduct:     cleanBrandingField(req.BrandProduct, 100, false),
+		BrandHashtags:    cleanBrandHashtags(req.BrandHashtags),
+	})
+	if errors.Is(err, store.ErrNoWatermarkLogo) {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		s.writeStoreError(w, err, "Proyek tidak ditemukan.")
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"project":       updated,
+		"watermark_key": updated.WatermarkKey(),
+	})
+}
+
+func normalizeWatermarkLogoImage(src image.Image, maxDim int) *image.NRGBA {
+	b := src.Bounds()
+	sw, sh := b.Dx(), b.Dy()
+	rgba := image.NewNRGBA(image.Rect(0, 0, sw, sh))
+	draw.Draw(rgba, rgba.Bounds(), src, b.Min, draw.Src)
+	if max(sw, sh) <= maxDim {
+		return rgba
+	}
+	dw, dh := sw, sh
+	if sw >= sh {
+		dw = maxDim
+		dh = max(1, (sh*maxDim+sw/2)/sw)
+	} else {
+		dh = maxDim
+		dw = max(1, (sw*maxDim+sh/2)/sh)
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < dh; y++ {
+		sy := (float64(y)+0.5)*float64(sh)/float64(dh) - 0.5
+		sy = math.Max(0, math.Min(float64(sh-1), sy))
+		y0 := int(math.Floor(sy))
+		y1 := min(sh-1, y0+1)
+		fy := sy - float64(y0)
+		for x := 0; x < dw; x++ {
+			sx := (float64(x)+0.5)*float64(sw)/float64(dw) - 0.5
+			sx = math.Max(0, math.Min(float64(sw-1), sx))
+			x0 := int(math.Floor(sx))
+			x1 := min(sw-1, x0+1)
+			fx := sx - float64(x0)
+
+			c00 := rgba.NRGBAAt(x0, y0)
+			c10 := rgba.NRGBAAt(x1, y0)
+			c01 := rgba.NRGBAAt(x0, y1)
+			c11 := rgba.NRGBAAt(x1, y1)
+			lerp := func(a, b, c, d uint8) uint8 {
+				top := float64(a)*(1-fx) + float64(b)*fx
+				bot := float64(c)*(1-fx) + float64(d)*fx
+				return uint8(math.Round(top*(1-fy) + bot*fy))
+			}
+			dst.SetNRGBA(x, y, color.NRGBA{
+				R: lerp(c00.R, c10.R, c01.R, c11.R),
+				G: lerp(c00.G, c10.G, c01.G, c11.G),
+				B: lerp(c00.B, c10.B, c01.B, c11.B),
+				A: lerp(c00.A, c10.A, c01.A, c11.A),
+			})
+		}
+	}
+	return dst
+}
+
+func (s *server) handleUploadWatermarkLogo(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.pathID(w, r)
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	if _, err := s.Store.GetProject(ctx, id); err != nil {
+		s.writeStoreError(w, err, "Proyek tidak ditemukan.")
+		return
+	}
+	if err := s.Layout.EnsureProjectDirs(id); err != nil {
+		s.Log.Error("gagal membuat folder proyek", "proyek", id, "err", err)
+		s.writeError(w, http.StatusInternalServerError, "Gagal menyiapkan folder proyek.")
+		return
+	}
+	if msg := s.checkDiskForUpload(r.ContentLength); msg != "" {
+		s.writeError(w, http.StatusInsufficientStorage, msg)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxWatermarkLogoBytes+(64<<10))
+	if err := r.ParseMultipartForm(maxWatermarkLogoBytes); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			s.writeError(w, http.StatusRequestEntityTooLarge, "Ukuran file logo maksimal 5 MB.")
+			return
+		}
+		s.writeError(w, http.StatusBadRequest, "Request harus multipart/form-data dengan field file.")
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "Pilih file gambar logo pada field file.")
+		return
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, maxWatermarkLogoBytes+1))
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "Gagal membaca file logo.")
+		return
+	}
+	if len(raw) == 0 {
+		s.writeError(w, http.StatusBadRequest, "File logo kosong.")
+		return
+	}
+	if len(raw) > maxWatermarkLogoBytes {
+		s.writeError(w, http.StatusRequestEntityTooLarge, "Ukuran file logo maksimal 5 MB.")
+		return
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "Format gambar tidak didukung. Gunakan PNG, JPG, atau GIF.")
+		return
+	}
+	if cfg.Width < 16 || cfg.Height < 16 || cfg.Width > 4096 || cfg.Height > 4096 {
+		s.writeError(w, http.StatusBadRequest, "Ukuran logo harus antara 16×16 dan 4096×4096 piksel.")
+		return
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "Format gambar tidak didukung. Gunakan PNG, JPG, atau GIF.")
+		return
+	}
+	normalized := normalizeWatermarkLogoImage(img, 512)
+	dst := s.Layout.WatermarkLogo(id)
+	tmp := fmt.Sprintf("%s.%d.tmp", dst, time.Now().UnixNano())
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		s.Log.Error("gagal menulis logo sementara", "proyek", id, "err", err)
+		s.writeError(w, http.StatusInternalServerError, "Gagal menyimpan logo watermark.")
+		return
+	}
+	encErr := png.Encode(f, normalized)
+	closeErr := f.Close()
+	if encErr != nil || closeErr != nil {
+		_ = os.Remove(tmp)
+		s.Log.Error("gagal menyimpan PNG logo", "proyek", id, "err", errors.Join(encErr, closeErr))
+		s.writeError(w, http.StatusInternalServerError, "Gagal memproses gambar logo.")
+		return
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		s.Log.Error("gagal memindahkan logo watermark", "proyek", id, "err", err)
+		s.writeError(w, http.StatusInternalServerError, "Gagal menyimpan logo watermark.")
+		return
+	}
+	updated, err := s.Store.BumpWatermarkLogo(ctx, id)
+	if err != nil {
+		_ = os.Remove(dst)
+		s.writeStoreError(w, err, "Proyek tidak ditemukan.")
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"project":       updated,
+		"watermark_key": updated.WatermarkKey(),
+	})
+}
+
+func (s *server) handleGetWatermarkLogo(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.pathID(w, r)
+	if !ok {
+		return
+	}
+	p, err := s.Store.GetProject(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, err, "Proyek tidak ditemukan.")
+		return
+	}
+	if p.WatermarkLogoRev <= 0 {
+		s.writeError(w, http.StatusNotFound, "Logo watermark belum diunggah.")
+		return
+	}
+	f, err := os.Open(s.Layout.WatermarkLogo(id))
+	if errors.Is(err, os.ErrNotExist) {
+		s.writeError(w, http.StatusNotFound, "Logo watermark tidak ditemukan.")
+		return
+	}
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Gagal membuka logo watermark.")
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Gagal membaca logo watermark.")
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	http.ServeContent(w, r, "watermark.png", fi.ModTime(), f)
+}
+
+func (s *server) handleDeleteWatermarkLogo(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.pathID(w, r)
+	if !ok {
+		return
+	}
+	if _, err := s.Store.GetProject(r.Context(), id); err != nil {
+		s.writeStoreError(w, err, "Proyek tidak ditemukan.")
+		return
+	}
+	_ = os.Remove(s.Layout.WatermarkLogo(id))
+	updated, err := s.Store.ClearWatermarkLogo(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, err, "Proyek tidak ditemukan.")
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"project":       updated,
+		"watermark_key": updated.WatermarkKey(),
+	})
 }

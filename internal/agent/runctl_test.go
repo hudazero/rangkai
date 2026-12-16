@@ -18,31 +18,18 @@ import (
 	"rangkai/internal/store"
 )
 
-// renderEnv menyiapkan usulan render_kombinasi H1-B1-C1 yang menunggu
-// jawaban. write dipanggil saat render sungguhan.
-func renderEnv(t *testing.T, write func(ctx context.Context, e *env, clips [3]store.Clip) error) (*env, store.RunStart, store.AgentEffect) {
-	t.Helper()
-	e := newEnv(t, testLimits(), calls(tc{"render_kombinasi", `{"kombinasi":["H1-B1-C1"]}`}), answer("Render gagal."))
-	clips := [3]store.Clip{
-		e.addClip(store.SegmentHook, 10),
-		e.addClip(store.SegmentBody, 10),
-		e.addClip(store.SegmentCTA, 10),
-	}
-	e.rend.out = RenderOutcome{Total: 1, Combos: 1, Queued: 1, OrderHash: "abc"}
-	e.rend.write = func(ctx context.Context) error { return write(ctx, e, clips) }
-	start := e.send("render")
+func TestExecuteNotFoundKeepsRun(t *testing.T) {
+	e := newEnv(t, testLimits(), calls(tc{"ulangi_transkrip", `{"klip":"H1"}`}), answer("Gagal."))
+	e.addClip(store.SegmentHook, 10)
+	start := e.send("ulangi")
 	e.waitRun(start.Run.ID, store.RunMenunggu)
 	e.waitIdle()
-	return e, start, e.effects(start.Run.ID)[0]
-}
-
-// Galat store.ErrNotFound dari aksi (misalnya data hilang di tengah render)
-// bukan berarti giliran terhapus: giliran harus tetap ditutup, bukan
-// ditinggal berjalan tanpa goroutine.
-func TestExecuteNotFoundKeepsRun(t *testing.T) {
-	e, start, eff := renderEnv(t, func(context.Context, *env, [3]store.Clip) error {
-		return fmt.Errorf("menyimpan output: %w", store.ErrNotFound)
-	})
+	eff := e.effects(start.Run.ID)[0]
+	orig := registry["ulangi_transkrip"].execute
+	registry["ulangi_transkrip"].execute = func(context.Context, *toolCtx, store.AgentEffect) (result, error) {
+		return result{}, fmt.Errorf("menyimpan: %w", store.ErrNotFound)
+	}
+	defer func() { registry["ulangi_transkrip"].execute = orig }()
 	if _, err := e.r.Answer(e.ctx, e.pid, eff.ID, true); err != nil {
 		t.Fatal(err)
 	}
@@ -54,56 +41,6 @@ func TestExecuteNotFoundKeepsRun(t *testing.T) {
 	}
 	if _, err := e.r.Send(e.ctx, e.pid, "lagi", false); errors.Is(err, ErrBusy) {
 		t.Errorf("giliran yatim memblokir pesan baru: %v", err)
-	}
-}
-
-// Klip dihapus di tengah render (galat FOREIGN KEY): usulan gagal dengan
-// pesan yang jelas dan giliran berlanjut sampai selesai.
-func TestRenderClipDeletedMidway(t *testing.T) {
-	e, start, eff := renderEnv(t, func(ctx context.Context, e *env, c [3]store.Clip) error {
-		if err := e.st.DeleteClip(ctx, c[1].ID); err != nil {
-			return err
-		}
-		_, err := e.st.UpsertOutput(ctx, store.NewOutput{
-			ProjectID: e.pid, HookClipID: &c[0].ID, BodyClipID: &c[1].ID, CTAClipID: &c[2].ID,
-			ComboKey: "x", Label: "H1-B1-C1",
-		})
-		if err == nil {
-			return errors.New("UpsertOutput seharusnya gagal")
-		}
-		return err
-	})
-	if _, err := e.r.Answer(e.ctx, e.pid, eff.ID, true); err != nil {
-		t.Fatal(err)
-	}
-	e.waitRun(start.Run.ID, store.RunSelesai)
-	e.waitIdle()
-	eff = e.effects(start.Run.ID)[0]
-	if eff.Status != store.EffectGagal || !strings.Contains(eff.Result, "Klip berubah saat render diproses") {
-		t.Errorf("usulan %s %q", eff.Status, eff.Result)
-	}
-}
-
-// Check menolak render bila basis usulan berubah; tidak ada yang ditulis.
-func TestRenderCheckStale(t *testing.T) {
-	var wrote atomic.Bool
-	e, start, eff := renderEnv(t, func(context.Context, *env, [3]store.Clip) error {
-		wrote.Store(true)
-		return nil
-	})
-	e.rend.mu.Lock()
-	e.rend.out.Rerender = 1
-	e.rend.mu.Unlock()
-	if _, err := e.r.Answer(e.ctx, e.pid, eff.ID, true); err != nil {
-		t.Fatal(err)
-	}
-	e.waitRun(start.Run.ID, store.RunSelesai)
-	eff = e.effects(start.Run.ID)[0]
-	if eff.Status != store.EffectGagal || !strings.Contains(eff.Result, "dirender ulang bertambah") {
-		t.Errorf("usulan %s %q", eff.Status, eff.Result)
-	}
-	if wrote.Load() {
-		t.Error("render tetap menulis walau basis berubah")
 	}
 }
 
@@ -151,7 +88,7 @@ func TestCancelOrphanRun(t *testing.T) {
 // Klien putus (ctx batal) sesudah jawaban tersimpan: giliran tetap
 // dilanjutkan, bukan ditinggal menunggu/berjalan tanpa goroutine.
 func TestAnswerClientGone(t *testing.T) {
-	e := newEnv(t, testLimits(), calls(tc{"potong_klip", `{"klip":"H1","buang_awal":1}`}), answer("Selesai."))
+	e := newEnv(t, testLimits(), calls(tc{"ulangi_transkrip", `{"klip":"H1"}`}), answer("Selesai."))
 	e.addClip(store.SegmentHook, 10)
 	start := e.send("potong")
 	e.waitRun(start.Run.ID, store.RunMenunggu)
@@ -214,7 +151,7 @@ func (c *answeredCtx) Err() error {
 // Selama proyek dihapus, jawaban usulan, pesan baru, dan percakapan baru
 // ditolak; sesudah dilepas semuanya normal kembali.
 func TestCancelProjectBlocksAnswer(t *testing.T) {
-	e := newEnv(t, testLimits(), calls(tc{"potong_klip", `{"klip":"H1","buang_awal":1}`}), answer("Selesai."))
+	e := newEnv(t, testLimits(), calls(tc{"ulangi_transkrip", `{"klip":"H1"}`}), answer("Selesai."))
 	e.addClip(store.SegmentHook, 10)
 	start := e.send("potong")
 	e.waitRun(start.Run.ID, store.RunMenunggu)
@@ -336,7 +273,7 @@ func TestCancelRaces(t *testing.T) {
 
 	t.Run("saat_usulan", func(t *testing.T) {
 		for i := 0; i < 15; i++ {
-			e := newEnv(t, testLimits(), calls(tc{"potong_klip", `{"klip":"H1","buang_awal":1}`}))
+			e := newEnv(t, testLimits(), calls(tc{"ulangi_transkrip", `{"klip":"H1"}`}))
 			e.addClip(store.SegmentHook, 10)
 			var wg sync.WaitGroup
 			var runID int64
@@ -361,7 +298,7 @@ func TestCancelRaces(t *testing.T) {
 
 	t.Run("bersama_jawaban", func(t *testing.T) {
 		for i := 0; i < 15; i++ {
-			e := newEnv(t, testLimits(), calls(tc{"potong_klip", `{"klip":"H1","buang_awal":1}`}), answer("Selesai."))
+			e := newEnv(t, testLimits(), calls(tc{"ulangi_transkrip", `{"klip":"H1"}`}), answer("Selesai."))
 			e.addClip(store.SegmentHook, 10)
 			start := e.send("potong")
 			e.waitRun(start.Run.ID, store.RunMenunggu)

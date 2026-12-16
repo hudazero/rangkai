@@ -58,7 +58,7 @@ export function automaticTransition(a, b, fps, clips, reviews) {
 export function cameraAt(seg, local) {
   const camera = seg.camera;
   if (!camera) return '';
-  const p = .5 - .5 * Math.cos(Math.PI * local / (span(seg) - 1));
+  const p = span(seg) > 1 ? .5 - .5 * Math.cos(Math.PI * local / (span(seg) - 1)) : 1;
   const focus = camera.focus || 'center';
   let x = focus.endsWith('left') ? 0 : focus.endsWith('right') ? 1 : .5;
   let y = focus.startsWith('top') ? 0 : focus.startsWith('bottom') ? 1 : .5;

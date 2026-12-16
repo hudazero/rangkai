@@ -101,3 +101,47 @@ func TestSRTAndText(t *testing.T) {
 		t.Errorf("Text = %q", got)
 	}
 }
+
+func TestTimelineASSWithWatermark(t *testing.T) {
+	st := StyleFor(1080, 1920)
+	out := TimelineASSWithWatermark(nil, nil, &WatermarkText{
+		Text:     "@detogreen.id{bad}",
+		Position: "bottom-left",
+		Opacity:  60,
+	}, 30, st)
+	for _, want := range []string{
+		"Style: watermark,Arial,",
+		"&H66FFFFFF,",
+		",1,43,43,230,1",
+		"Dialogue: 2,0:00:00.00,9:59:59.00,watermark,,0,0,0,,@detogreen.id(bad)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("ASS watermark tidak memuat %q:\n%s", want, out)
+		}
+	}
+	if empty := TimelineASSWithWatermark(nil, nil, &WatermarkText{Text: "   "}, 30, st); strings.Contains(empty, "Style: watermark") {
+		t.Errorf("teks kosong seharusnya tidak menulis style watermark:\n%s", empty)
+	}
+}
+
+func TestTimelineVerticalSafeZone(t *testing.T) {
+	titles := []Title{{StartFrame: 0, EndFrame: 60, Text: "Cek Keranjang", Position: "bottom", Style: "headline"}}
+	vert := TimelineASSWithWatermark(nil, titles, &WatermarkText{Text: "@detogreen", Position: "bottom-right", Opacity: 75}, 30, StyleFor(1080, 1920))
+	if !strings.Contains(vert, ",3,43,43,230,1") {
+		t.Errorf("watermark vertikal MarginV harus 230:\n%s", vert)
+	}
+	if !strings.Contains(vert, `\pos(540,1574)`) {
+		t.Errorf("judul bawah vertikal harus di pos(540,1574):\n%s", vert)
+	}
+	if !strings.Contains(vert, ",2,86,86,576,1") {
+		t.Errorf("caption vertikal di atas judul harus MarginV 576:\n%s", vert)
+	}
+
+	land := TimelineASSWithWatermark(nil, titles, &WatermarkText{Text: "@detogreen", Position: "bottom-right", Opacity: 75}, 30, StyleFor(1920, 1080))
+	if !strings.Contains(land, ",3,77,77,38,1") {
+		t.Errorf("watermark mendatar tetap MarginV 38:\n%s", land)
+	}
+	if !strings.Contains(land, `\pos(960,994)`) {
+		t.Errorf("judul bawah mendatar tetap di pos(960,994):\n%s", land)
+	}
+}

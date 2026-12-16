@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"log/slog"
 	"mime/multipart"
@@ -401,6 +404,25 @@ func TestUploadRenderFlow(t *testing.T) {
 		t.Fatalf("file upload H1 harus terhapus, err = %v", err)
 	}
 	wantStatus(t, e.json(t, http.MethodDelete, "/api/clips/"+itoa(up.Clips[0].ID), ""), http.StatusNotFound)
+
+	outPath := e.layout.Output(p.ID, outputs[0].ID)
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outPath, []byte("mp4"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, e.json(t, http.MethodDelete, "/api/outputs/"+itoa(outputs[0].ID), ""), http.StatusNoContent)
+	if _, err := os.Stat(outPath); !os.IsNotExist(err) {
+		t.Fatalf("file output harus terhapus, err = %v", err)
+	}
+	rec = e.json(t, http.MethodGet, "/api/projects/"+itoa(p.ID), "")
+	wantStatus(t, rec, http.StatusOK)
+	decode(t, rec, &detail)
+	if len(detail.Outputs) != 0 {
+		t.Fatalf("output harus hilang dari proyek: %+v", detail.Outputs)
+	}
+	wantStatus(t, e.json(t, http.MethodDelete, "/api/outputs/"+itoa(outputs[0].ID), ""), http.StatusNotFound)
 
 	wantStatus(t, e.json(t, http.MethodDelete, "/api/projects/"+itoa(p.ID), ""), http.StatusNoContent)
 	if _, err := os.Stat(e.layout.ProjectDir(p.ID)); !os.IsNotExist(err) {
@@ -1050,4 +1072,544 @@ func TestProjectSimilarClips(t *testing.T) {
 	if want := []score.Likeness{{A: clips[0].ID, B: clips[1].ID, Basis: score.LikeSpeech}}; !slices.Equal(detail.Similar, want) {
 		t.Fatalf("klip mirip = %+v, ingin %+v", detail.Similar, want)
 	}
+}
+
+type fakeMatrixComposer struct {
+	*fakeRanker
+	calls    atomic.Int32
+	genCalls atomic.Int32
+}
+
+func (f *fakeMatrixComposer) GenerateScriptBrief(_ context.Context, in ai.BriefGenInput) (ai.GeneratedBrief, error) {
+	f.genCalls.Add(1)
+	return ai.GeneratedBrief{
+		Title:    in.Product + " Brief",
+		Product:  in.Product,
+		Audience: in.Audience,
+		Tone:     in.Tone,
+		Notes:    "Rekam dengan pencahayaan terang.",
+		Hooks: []ai.GeneratedTake{
+			{Script: "Coba " + in.Product + " sekarang!", Visual: "Pegang produk di dekat kamera", DurationSec: 4},
+			{Script: "Masih sering bingung pilih teh herbal?", Visual: "Close up seduhan teh", DurationSec: 5},
+		},
+		Bodies: []ai.GeneratedTake{
+			{Script: "", Visual: "Tuang air hangat ke gelas dan perlihatkan kemasan", DurationSec: 6},
+		},
+		CTAs: []ai.GeneratedTake{
+			{Script: "Cek keranjang kuning sebelum kehabisan.", Visual: "Tunjuk pojok kiri bawah sambil tersenyum", DurationSec: 4},
+		},
+	}, nil
+}
+
+func (f *fakeMatrixComposer) ComposeMatrix(_ context.Context, input string) (ai.MatrixResult, error) {
+	f.calls.Add(1)
+	var req struct {
+		Klip []struct {
+			Label          string `json:"label"`
+			TimelineVisual []struct {
+				Fase string `json:"fase"`
+			} `json:"timeline_visual"`
+		} `json:"klip"`
+		Kombinasi []struct {
+			ID       int      `json:"id"`
+			Code     string   `json:"kode"`
+			Segments []string `json:"segmen"`
+		} `json:"kombinasi"`
+	}
+	if err := json.Unmarshal([]byte(input), &req); err != nil {
+		return ai.MatrixResult{}, err
+	}
+	res := ai.MatrixResult{
+		Brief: ai.MatrixBrief{
+			Title:       "Brief Seri Caladeva",
+			Summary:     "18 variasi lolos formula konsisten merek Caladeva; B1 disisihkan.",
+			MainProduct: "Caladeva Herbal Tea",
+			TopPattern:  "H1/H2 -> B2/B3 -> C1..C3",
+			VisualNote:  "Klip tanpa suara dilengkapi teks layar & naskah ber-timestamp.",
+			MainCaption: "Seduh Caladeva Herbal Tea tiap hari.",
+			Formulas: []ai.MatrixFormula{{
+				Name:          "Formula Utama Caladeva",
+				Pattern:       "H* -> B2/B3 -> C*",
+				Reason:        "Semua segmen menampilkan atau membahas Caladeva.",
+				ScriptConcept: "Buka hook -> demo -> ajak coba.",
+			}},
+			Rejections: []ai.MatrixRejection{{
+				Target: "B1",
+				Kind:   "klip",
+				Reason: "Menampilkan merek berbeda dari seri Caladeva.",
+			}},
+			ClipScripts: []ai.MatrixSegmentScript{
+				{Label: "B2", OnScreenText: "Seduh hangat Caladeva", VoiceScript: "Cukup seduh satu kantong di air hangat.", Position: "bottom", Style: "headline"},
+				{Label: "C1", OnScreenText: "Coba Caladeva sekarang", VoiceScript: "Cek keranjang sekarang juga.", Position: "bottom", Style: "cta"},
+			},
+		},
+	}
+	for _, cb := range req.Kombinasi {
+		if slices.Contains(cb.Segments, "B1") {
+			continue
+		}
+		res.Items = append(res.Items, ai.MatrixItemPlan{
+			Index:       cb.ID,
+			Formula:     "Formula Utama Caladeva",
+			Score:       90 - (cb.ID % 20),
+			Recommended: len(res.Items) < 5,
+			Title:       "Versi " + cb.Code,
+			Reason:      "Alur visual konsisten dan fokus pada produk Caladeva.",
+			Transitions: []string{"fade", "cut"},
+			Caption:     "Cek Caladeva di keranjang.",
+			SegmentScripts: []ai.MatrixSegmentScript{
+				{Label: cb.Segments[0], OnScreenText: "", VoiceScript: "Hook pembuka alami."},
+				{Label: cb.Segments[1], OnScreenText: "Seduh Caladeva hangat", VoiceScript: "Seduh hangat sebelum beraktivitas.", Position: "bottom", Style: "headline"},
+				{Label: cb.Segments[2], OnScreenText: "Cek keranjang!", VoiceScript: "Klik keranjang sekarang.", Position: "bottom", Style: "cta"},
+			},
+		})
+	}
+	return res, nil
+}
+
+func TestComposeMatrixAndBatchRender(t *testing.T) {
+	composer := &fakeMatrixComposer{fakeRanker: &fakeRanker{}}
+	e := newEnv(t, 1<<20, func(d *Deps) {
+		d.STTEnabled, d.LLMEnabled, d.ScoreVersion, d.DraftRanker = true, true, "v|uji", composer
+	})
+	ctx := context.Background()
+	p := e.createProject(t)
+	wantStatus(t, e.upload(t, p.ID, "hook", [2]string{"h1.mp4", "h1"}, [2]string{"h2.mp4", "h2"}, [2]string{"h3.mp4", "h3"}), http.StatusCreated)
+	wantStatus(t, e.upload(t, p.ID, "body", [2]string{"b1.mp4", "b1"}, [2]string{"b2.mp4", "b2"}, [2]string{"b3.mp4", "b3"}), http.StatusCreated)
+	wantStatus(t, e.upload(t, p.ID, "cta", [2]string{"c1.mp4", "c1"}, [2]string{"c2.mp4", "c2"}, [2]string{"c3.mp4", "c3"}), http.StatusCreated)
+	e.markReady(t)
+
+	clips, err := e.st.ListClips(ctx, p.ID)
+	if err != nil || len(clips) != 9 {
+		t.Fatalf("ListClips = %d, %v", len(clips), err)
+	}
+	if _, err := e.st.QueueTranscripts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	times := []float64{0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8}
+	samples := make([]ai.VisualSample, 9)
+	for i := range samples {
+		samples[i] = ai.VisualSample{Frame: i + 1, Status: "terlihat"}
+	}
+	for {
+		c, ok, err := e.st.ClaimTranscript(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		var segs []subtitle.Segment
+		lang := ""
+		if c.Label == "H1" {
+			lang = "id"
+			segs = []subtitle.Segment{{Start: 0.1, End: 1.5, Text: "Coba teh ini"}}
+		}
+		if _, err := e.st.FinishTranscript(ctx, c.ID, lang, segs); err != nil {
+			t.Fatal(err)
+		}
+		product, kw := "Caladeva Herbal Tea", "Caladeva"
+		if c.Label == "B1" {
+			product, kw = "MerekLain Herbal", "MerekLain"
+		}
+		vraw, _ := json.Marshal(score.ClipVision{
+			Visual: ai.Visual{
+				Product:  product,
+				Keywords: []string{kw},
+				Start:    "Produk dipegang jelas",
+				Action:   "Menyeduh produk perlahan",
+				End:      "Produk di tengah frame",
+				Times:    times,
+				Samples:  samples,
+				Creative: &ai.Creative{Hook: 4, Appeal: 4, Composition: 4, Retention: 4, Reason: "Jelas dan fokus produk."},
+			},
+		})
+		if err := e.st.SaveVision(ctx, c.ID, c.MediaRevision, ai.VisionVersion("v|uji"), string(vraw), []byte("jpg")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	base := "/api/projects/" + itoa(p.ID) + "/drafts"
+	rec := e.json(t, http.MethodPost, base+"/compose", `{"instruction":"Utamakan visual produk"}`)
+	wantStatus(t, rec, http.StatusOK)
+	var out struct {
+		Drafts      []store.Draft  `json:"drafts"`
+		MatrixBrief ai.MatrixBrief `json:"matrix_brief"`
+	}
+	decode(t, rec, &out)
+	if len(out.Drafts) != 18 {
+		t.Fatalf("jumlah draf matriks = %d, ingin 18", len(out.Drafts))
+	}
+	if out.MatrixBrief.ComboCount != 18 || out.MatrixBrief.TotalPossible != 27 || out.MatrixBrief.ExcludedCount != 9 || out.MatrixBrief.Mode != "ai" || composer.calls.Load() != 1 {
+		t.Fatalf("matrix_brief = %+v, calls = %d", out.MatrixBrief, composer.calls.Load())
+	}
+	if len(out.MatrixBrief.Formulas) != 1 || len(out.MatrixBrief.Rejections) != 1 || len(out.MatrixBrief.Scripts) != 18 {
+		t.Fatalf("formulas=%d rejections=%d scripts=%d", len(out.MatrixBrief.Formulas), len(out.MatrixBrief.Rejections), len(out.MatrixBrief.Scripts))
+	}
+	if len(out.Drafts[0].Segments) < 3 || len(out.Drafts[0].Segments[1].Layers) == 0 {
+		t.Fatalf("segmen visual tanpa narasi seharusnya mendapat layer teks: %+v", out.Drafts[0].Segments)
+	}
+
+	var detail struct {
+		Drafts        []store.Draft        `json:"drafts"`
+		MatrixBrief   *ai.MatrixBrief      `json:"matrix_brief"`
+		ClipTimelines map[int64]clipTimeline `json:"clip_timelines"`
+	}
+	decode(t, e.json(t, http.MethodGet, "/api/projects/"+itoa(p.ID), ""), &detail)
+	if len(detail.Drafts) != 18 || len(detail.Drafts[0].Segments) != 3 || detail.MatrixBrief == nil || detail.MatrixBrief.ComboCount != 18 {
+		t.Fatalf("GET project tidak memuat matriks tersaring: drafts=%d brief=%+v", len(detail.Drafts), detail.MatrixBrief)
+	}
+	if len(detail.ClipTimelines) != 9 {
+		t.Fatalf("clip_timelines = %d, ingin 9", len(detail.ClipTimelines))
+	}
+	hasPhases := false
+	for _, tl := range detail.ClipTimelines {
+		if len(tl.VisualPhases) == 3 {
+			hasPhases = true
+			break
+		}
+	}
+	if !hasPhases {
+		t.Fatalf("timeline_visual 3 fase tidak terisi pada clip_timelines")
+	}
+
+	var refs []store.DraftRef
+	for _, d := range detail.Drafts {
+		if d.Recommended {
+			refs = append(refs, store.DraftRef{ID: d.ID, Revision: d.Revision})
+		}
+	}
+	if len(refs) == 0 {
+		t.Fatal("minimal harus ada satu draf rekomendasi")
+	}
+	batchBody, _ := json.Marshal(map[string]any{"drafts": refs, "subtitles": true})
+	rec = e.json(t, http.MethodPost, base+"/render-batch", string(batchBody))
+	wantStatus(t, rec, http.StatusOK)
+	var rendered struct {
+		Queued int `json:"queued"`
+	}
+	decode(t, rec, &rendered)
+	if rendered.Queued != len(refs) {
+		t.Fatalf("render-batch queued = %d, ingin %d", rendered.Queued, len(refs))
+	}
+}
+
+func TestBriefsAndProjectIntegration(t *testing.T) {
+	composer := &fakeMatrixComposer{fakeRanker: &fakeRanker{}}
+	e := newEnv(t, 1<<20, func(d *Deps) {
+		d.LLMEnabled, d.ScoreVersion, d.DraftRanker = true, "v|uji", composer
+	})
+
+	rec := e.json(t, http.MethodPost, "/api/briefs/generate",
+		`{"product":"DetoGreen Tea","audience":"Ibu muda","tone":"Ramah","hook_count":2,"body_count":1,"cta_count":1,"save":true}`)
+	wantStatus(t, rec, http.StatusCreated)
+	var genOut struct {
+		Brief store.ScriptBrief `json:"brief"`
+	}
+	decode(t, rec, &genOut)
+	if genOut.Brief.ID == 0 || composer.genCalls.Load() != 1 || len(genOut.Brief.Takes.Hooks) != 2 {
+		t.Fatalf("generate brief = %+v, calls = %d", genOut.Brief, composer.genCalls.Load())
+	}
+
+	rec = e.json(t, http.MethodGet, "/api/briefs", "")
+	wantStatus(t, rec, http.StatusOK)
+	var listOut struct {
+		Briefs     []store.ScriptBrief `json:"briefs"`
+		LLMEnabled bool                `json:"llm_enabled"`
+	}
+	decode(t, rec, &listOut)
+	if len(listOut.Briefs) != 1 || !listOut.LLMEnabled {
+		t.Fatalf("list briefs = %+v", listOut)
+	}
+
+	rec = e.json(t, http.MethodPut, "/api/briefs/"+itoa(genOut.Brief.ID),
+		`{"title":"DetoGreen Edit","product":"DetoGreen Tea","audience":"Pekerja","tone":"Ringkas","notes":"Pakai gelas kaca","takes":{"hooks":[{"script":"Perut terasa berat?","visual":"Pegang perut","duration_sec":5}],"bodies":[],"ctas":[{"script":"Klik keranjang sekarang.","visual":"Angkat kaleng","duration_sec":4}]}}`)
+	wantStatus(t, rec, http.StatusOK)
+	decode(t, rec, &genOut)
+	if genOut.Brief.Title != "DetoGreen Edit" || genOut.Brief.Takes.Hooks[0].Label != "H1" {
+		t.Fatalf("update brief = %+v", genOut.Brief)
+	}
+
+	rec = e.json(t, http.MethodPost, "/api/projects",
+		`{"name":"Proyek Brief","width":1080,"height":1920,"fps":30,"brief_id":`+itoa(genOut.Brief.ID)+`}`)
+	wantStatus(t, rec, http.StatusCreated)
+	var proj store.Project
+	decode(t, rec, &proj)
+	if proj.BriefID == nil || *proj.BriefID != genOut.Brief.ID {
+		t.Fatalf("create project dengan brief_id = %+v", proj)
+	}
+
+	var detail struct {
+		Project     store.Project      `json:"project"`
+		ScriptBrief *store.ScriptBrief `json:"script_brief"`
+	}
+	decode(t, e.json(t, http.MethodGet, "/api/projects/"+itoa(proj.ID), ""), &detail)
+	if detail.ScriptBrief == nil || detail.ScriptBrief.Title != "DetoGreen Edit" {
+		t.Fatalf("GET project script_brief = %+v", detail.ScriptBrief)
+	}
+
+	rec = e.json(t, http.MethodPut, "/api/projects/"+itoa(proj.ID)+"/brief", `{"brief_id":null}`)
+	wantStatus(t, rec, http.StatusOK)
+	var unlinkOut struct {
+		Project     store.Project      `json:"project"`
+		ScriptBrief *store.ScriptBrief `json:"script_brief"`
+	}
+	decode(t, rec, &unlinkOut)
+	if unlinkOut.Project.BriefID != nil || unlinkOut.ScriptBrief != nil {
+		t.Fatalf("unlink brief = %+v", unlinkOut)
+	}
+
+	rec = e.json(t, http.MethodPut, "/api/projects/"+itoa(proj.ID)+"/brief", `{"brief_id":`+itoa(genOut.Brief.ID)+`}`)
+	wantStatus(t, rec, http.StatusOK)
+
+	wantStatus(t, e.json(t, http.MethodPost, "/api/projects", `{"name":"Invalid","width":1080,"height":1920,"fps":30,"brief_id":99999}`), http.StatusBadRequest)
+	wantStatus(t, e.json(t, http.MethodDelete, "/api/briefs/"+itoa(genOut.Brief.ID), ""), http.StatusNoContent)
+	wantStatus(t, e.json(t, http.MethodGet, "/api/briefs/"+itoa(genOut.Brief.ID), ""), http.StatusNotFound)
+}
+
+type fakeSmallModelComposer struct {
+	*fakeRanker
+}
+
+func (f *fakeSmallModelComposer) ComposeMatrix(_ context.Context, _ string) (ai.MatrixResult, error) {
+	return ai.MatrixResult{
+		Brief: ai.MatrixBrief{
+			Title:       "Dari Seduhan ke DetoGreen",
+			Summary:     "Formula valid H1/H2 -> B2 -> C1/C2/C3; B1, B3, dan H3 disisihkan.",
+			MainProduct: "DetoGreen",
+			MainCaption: "Seduh hangat DetoGreen setiap hari.",
+			Formulas: []ai.MatrixFormula{{
+				Name:    "Formula 1",
+				Pattern: "H1/H2 -> B2 -> C1/C2/C3",
+				Hooks:   []string{"H1", "H2"},
+				Bodies:  []string{"B2"},
+				CTAs:    []string{"C1", "C2", "C3"},
+				Reason:  "Alur visual dan produk hijau konsisten.",
+			}},
+			Rejections: []ai.MatrixRejection{
+				{Target: "B1", Kind: "klip", Reason: "Menampilkan Caladeya Herbal Tea berbeda merek."},
+				{Target: "B3", Kind: "klip", Reason: "Menampilkan Caladeva Herbal Tea berbeda merek."},
+				{Target: "H3", Kind: "klip", Reason: "Pria memegang perut tanpa produk teh."},
+			},
+			ClipScripts: []ai.MatrixSegmentScript{
+				{Label: "H1", OnScreenText: "Teh keemasan hangat", VoiceScript: "Nikmati teh hangat setiap pagi.", Position: "bottom", Style: "headline"},
+				{Label: "H2", OnScreenText: "Aduk teh herbal", VoiceScript: "Mulai dari secangkir teh hangat.", Position: "bottom", Style: "headline"},
+				{Label: "B2", OnScreenText: "Nikmati selagi hangat", VoiceScript: "Minum bersama kotak Detox Green.", Position: "bottom", Style: "headline"},
+				{Label: "C1", OnScreenText: "Cek DetoGreen", VoiceScript: "Pilih kaleng DetoGreen favoritmu.", Position: "bottom", Style: "cta"},
+				{Label: "C2", OnScreenText: "Angkat cangkir", VoiceScript: "Nikmati DetoGreen sekarang.", Position: "top", Style: "badge"},
+				{Label: "C3", OnScreenText: "Stok DetoGreen", VoiceScript: "Klik keranjang untuk DetoGreen.", Position: "bottom", Style: "cta"},
+			},
+		},
+		Items: []ai.MatrixItemPlan{
+			{Index: 1, Formula: "Formula 1", Score: 85, Recommended: true, Title: "Salah Indeks 1", Caption: "Coba DetoGreen."},
+			{Index: 2, Formula: "Formula 1", Score: 82, Recommended: false, Title: "Salah Indeks 2", Caption: "Coba DetoGreen."},
+		},
+	}, nil
+}
+
+func TestComposeMatrixDeterministicFilterAndOCRFuzzyMatch(t *testing.T) {
+	composer := &fakeSmallModelComposer{fakeRanker: &fakeRanker{}}
+	e := newEnv(t, 1<<20, func(d *Deps) {
+		d.STTEnabled, d.LLMEnabled, d.ScoreVersion, d.DraftRanker = true, true, "v|cx/gpt-6-luna", composer
+	})
+	ctx := context.Background()
+	p := e.createProject(t)
+	wantStatus(t, e.upload(t, p.ID, "hook", [2]string{"h1.mp4", "h1"}, [2]string{"h2.mp4", "h2"}, [2]string{"h3.mp4", "h3"}), http.StatusCreated)
+	wantStatus(t, e.upload(t, p.ID, "body", [2]string{"b1.mp4", "b1"}, [2]string{"b2.mp4", "b2"}, [2]string{"b3.mp4", "b3"}), http.StatusCreated)
+	wantStatus(t, e.upload(t, p.ID, "cta", [2]string{"c1.mp4", "c1"}, [2]string{"c2.mp4", "c2"}, [2]string{"c3.mp4", "c3"}), http.StatusCreated)
+	e.markReady(t)
+
+	if _, err := e.st.QueueTranscripts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	times := []float64{0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8}
+	samples := make([]ai.VisualSample, 9)
+	for i := range samples {
+		samples[i] = ai.VisualSample{Frame: i + 1, Status: "terlihat"}
+	}
+	meta := map[string][2]string{
+		"H1": {"Teh Kuning", "Teh Kuning"},
+		"H2": {"Seduhan Teh", "Teh Herbal"},
+		"H3": {"", ""},
+		"B1": {"Caladeya Herbal Tea", "Caladeya Herbal Tea"},
+		"B2": {"Detox Green", "Detox Green"},
+		"B3": {"Caladeva Herbal Tea", "Caladeva Herbal Tea"},
+		"C1": {"DetoGreen", "DetoGreen"},
+		"C2": {"DetoGreen", "DetoGreen"},
+		"C3": {"DetoGreen", "DetoGreen"},
+	}
+	for {
+		c, ok, err := e.st.ClaimTranscript(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		var segs []subtitle.Segment
+		lang := ""
+		if c.Label == "C2" {
+			lang = "id"
+			segs = []subtitle.Segment{{Start: 0.1, End: 1.5, Text: "Pilih DetoGreen"}}
+		}
+		if _, err := e.st.FinishTranscript(ctx, c.ID, lang, segs); err != nil {
+			t.Fatal(err)
+		}
+		m := meta[c.Label]
+		var kws []string
+		if m[1] != "" {
+			kws = []string{m[1]}
+		}
+		vraw, _ := json.Marshal(score.ClipVision{
+			Visual: ai.Visual{
+				Product:  m[0],
+				Keywords: kws,
+				Start:    "Awal adegan jelas",
+				Action:   "Aksi produk terlihat",
+				End:      "Akhir adegan jelas",
+				Times:    times,
+				Samples:  samples,
+				Creative: &ai.Creative{Hook: 4, Appeal: 4, Composition: 4, Retention: 4, Reason: "Visual jelas."},
+			},
+		})
+		if err := e.st.SaveVision(ctx, c.ID, c.MediaRevision, ai.VisionVersion("v|cx/gpt-6-luna"), string(vraw), []byte("jpg")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rec := e.json(t, http.MethodPost, "/api/projects/"+itoa(p.ID)+"/drafts/compose", `{"instruction":""}`)
+	wantStatus(t, rec, http.StatusOK)
+	var out struct {
+		Drafts      []store.Draft  `json:"drafts"`
+		MatrixBrief ai.MatrixBrief `json:"matrix_brief"`
+	}
+	decode(t, rec, &out)
+	if len(out.Drafts) != 6 || out.MatrixBrief.ComboCount != 6 || out.MatrixBrief.ExcludedCount != 21 {
+		t.Fatalf("drafts=%d brief=%+v, ingin 6 lolos / 21 disisihkan", len(out.Drafts), out.MatrixBrief)
+	}
+	clips, err := e.st.ListClips(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	labelByID := make(map[int64]string, len(clips))
+	for _, c := range clips {
+		labelByID[c.ID] = c.Label
+	}
+	for _, d := range out.Drafts {
+		for _, seg := range d.Segments {
+			lbl := labelByID[seg.ClipID]
+			if lbl == "B1" || lbl == "B3" || lbl == "H3" {
+				t.Fatalf("klip ditolak %s bocor ke kombinasi %s", lbl, d.ComboKey)
+			}
+		}
+		if labelByID[d.Segments[1].ClipID] != "B2" || len(d.Segments[1].Layers) == 0 {
+			t.Fatalf("kombinasi %s tidak memakai B2 dengan layer teks naskah_klip: %+v", d.ComboKey, d.Segments[1])
+		}
+	}
+}
+
+func makePNGBytes(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: 120, G: 190, B: 140, A: 200})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func uploadMultipartFile(t *testing.T, h http.Handler, url, field, name string, data []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	pw, err := mw.CreateFormFile(field, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	_ = mw.Close()
+	req := httptest.NewRequest(http.MethodPost, url, &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestProjectBrandingAndWatermarkEndpoints(t *testing.T) {
+	e := newEnv(t, 10<<20)
+	p := e.createProject(t)
+	base := "/api/projects/" + itoa(p.ID)
+
+	wantStatus(t, e.json(t, http.MethodPut, base+"/branding", `{"watermark_kind":"text","watermark_text":"@a","watermark_opacity":5}`), http.StatusBadRequest)
+	wantStatus(t, e.json(t, http.MethodPut, base+"/branding", `{"watermark_kind":"logo","watermark_pos":"top-right","watermark_opacity":75}`), http.StatusBadRequest)
+
+	rec := e.json(t, http.MethodPut, base+"/branding", `{
+		"watermark_kind": "text",
+		"watermark_text": " @detogreen.id{tag} ",
+		"watermark_pos": "bottom-left",
+		"watermark_opacity": 80,
+		"brand_name": "@detogreen",
+		"brand_product": "DetoGreen Teh",
+		"brand_hashtags": "DetoGreen, #herbal #detogreen"
+	}`)
+	wantStatus(t, rec, http.StatusOK)
+	var bOut struct {
+		Project      store.Project `json:"project"`
+		WatermarkKey string        `json:"watermark_key"`
+	}
+	decode(t, rec, &bOut)
+	if bOut.Project.WatermarkKind != "text" || bOut.Project.WatermarkText != "@detogreen.id tag" ||
+		bOut.Project.WatermarkPos != "bottom-left" || bOut.Project.WatermarkOpacity != 80 ||
+		bOut.Project.BrandHashtags != "#DetoGreen #herbal" || len(bOut.WatermarkKey) != 8 {
+		t.Fatalf("branding update = %+v, key=%q", bOut.Project, bOut.WatermarkKey)
+	}
+
+	var detail struct {
+		Project      store.Project `json:"project"`
+		WatermarkKey string        `json:"watermark_key"`
+	}
+	decode(t, e.json(t, http.MethodGet, base, ""), &detail)
+	if detail.WatermarkKey != bOut.WatermarkKey || detail.Project.BrandProduct != "DetoGreen Teh" {
+		t.Fatalf("GET project branding = %+v key=%q", detail.Project, detail.WatermarkKey)
+	}
+
+	wantStatus(t, uploadMultipartFile(t, e.h, base+"/watermark/logo", "file", "bad.txt", []byte("bukan gambar")), http.StatusBadRequest)
+	wantStatus(t, uploadMultipartFile(t, e.h, base+"/watermark/logo", "file", "tiny.png", makePNGBytes(t, 8, 8)), http.StatusBadRequest)
+
+	rec = uploadMultipartFile(t, e.h, base+"/watermark/logo", "file", "big.png", makePNGBytes(t, 600, 300))
+	wantStatus(t, rec, http.StatusOK)
+	decode(t, rec, &bOut)
+	if bOut.Project.WatermarkKind != "logo" || bOut.Project.WatermarkLogoRev != 1 || bOut.WatermarkKey == "" {
+		t.Fatalf("upload logo = %+v key=%q", bOut.Project, bOut.WatermarkKey)
+	}
+
+	getLogo := httptest.NewRequest(http.MethodGet, base+"/watermark/logo", nil)
+	logoRec := httptest.NewRecorder()
+	e.h.ServeHTTP(logoRec, getLogo)
+	wantStatus(t, logoRec, http.StatusOK)
+	if ct := logoRec.Header().Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("Content-Type logo = %q, ingin image/png", ct)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(logoRec.Body.Bytes()))
+	if err != nil || cfg.Width != 512 || cfg.Height != 256 {
+		t.Fatalf("ukuran logo normalisasi = %+v, err = %v", cfg, err)
+	}
+
+	delRec := e.json(t, http.MethodDelete, base+"/watermark/logo", "")
+	wantStatus(t, delRec, http.StatusOK)
+	decode(t, delRec, &bOut)
+	if bOut.Project.WatermarkKind != "none" || bOut.Project.WatermarkLogoRev != 0 || bOut.WatermarkKey != "" {
+		t.Fatalf("delete logo = %+v key=%q", bOut.Project, bOut.WatermarkKey)
+	}
+
+	logoRec2 := httptest.NewRecorder()
+	e.h.ServeHTTP(logoRec2, httptest.NewRequest(http.MethodGet, base+"/watermark/logo", nil))
+	wantStatus(t, logoRec2, http.StatusNotFound)
 }

@@ -176,7 +176,7 @@ func StyleFor(width, height int) Style {
 // ASS menulis segmen sebagai file Advanced SubStation Alpha. Segmen harus
 // sudah dipotong (lihat Chunk).
 func ASS(segs []Segment, st Style) string {
-	return TimelineASS(segs, nil, 0, st)
+	return TimelineASSWithWatermark(segs, nil, nil, 0, st)
 }
 
 type Title struct {
@@ -184,13 +184,31 @@ type Title struct {
 	Text, Position, Style string
 }
 
+type WatermarkText struct {
+	Text     string
+	Position string
+	Opacity  int
+}
+
 func TimelineASS(segs []Segment, titles []Title, fps int, st Style) string {
+	return TimelineASSWithWatermark(segs, titles, nil, fps, st)
+}
+
+func TimelineASSWithWatermark(segs []Segment, titles []Title, wm *WatermarkText, fps int, st Style) string {
 	var b strings.Builder
 	for _, title := range titles {
 		if title.Position == "bottom" {
-			st.MarginV = max(st.MarginV, int(math.Round(float64(st.Height)*0.28)))
+			ratio := 0.28
+			if st.Height > st.Width {
+				ratio = 0.30
+			}
+			st.MarginV = max(st.MarginV, int(math.Round(float64(st.Height)*ratio)))
 			break
 		}
+	}
+	wmClean := ""
+	if wm != nil {
+		wmClean = assText(wm.Text)
 	}
 	fmt.Fprintf(&b, "[Script Info]\nScriptType: v4.00+\nPlayResX: %d\nPlayResY: %d\n", st.Width, st.Height)
 	b.WriteString("WrapStyle: 0\nScaledBorderAndShadow: yes\nYCbCr Matrix: TV.709\n\n")
@@ -198,7 +216,7 @@ func TimelineASS(segs []Segment, titles []Title, fps int, st Style) string {
 	b.WriteString("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, " +
 		"Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, " +
 		"Alignment, MarginL, MarginR, MarginV, Encoding\n")
-	fmt.Fprintf(&b, "Style: Default,%s,%d,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,%d,0,2,%d,%d,%d,1\n\n",
+	fmt.Fprintf(&b, "Style: Default,%s,%d,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,%d,0,2,%d,%d,%d,1\n",
 		assStyleName(st.Font), st.FontSize, st.Outline, st.MarginH, st.MarginH, st.MarginV)
 	if len(titles) > 0 {
 		short := float64(min(st.Width, st.Height))
@@ -210,6 +228,36 @@ func TimelineASS(segs []Segment, titles []Title, fps int, st Style) string {
 		writeStyle("badge", "63DAFF", "181818", .066, 3, max(2, int(short*.012)))
 		writeStyle("cta", "FFFFFF", "C54B20", .066, 3, max(2, int(short*.012)))
 	}
+	if wmClean != "" {
+		opacity := wm.Opacity
+		if opacity == 0 {
+			opacity = 75
+		} else {
+			opacity = min(100, max(15, opacity))
+		}
+		alpha := int(math.Round(float64(100-opacity) * 255.0 / 100.0))
+		outAlpha := min(245, alpha+int(math.Round(float64(255-alpha)*0.25)))
+		align := 9
+		switch wm.Position {
+		case "top-left":
+			align = 7
+		case "bottom-left":
+			align = 1
+		case "bottom-right":
+			align = 3
+		}
+		short := float64(min(st.Width, st.Height))
+		wmSize := max(16, int(math.Round(short*0.036)))
+		wmOutline := max(1, int(math.Round(short*0.003)))
+		wmMarginH := max(16, int(math.Round(float64(st.Width)*0.04)))
+		wmMarginV := max(16, int(math.Round(float64(st.Height)*0.035)))
+		if (wm.Position == "bottom-left" || wm.Position == "bottom-right") && st.Height > st.Width {
+			wmMarginV = max(16, int(math.Round(float64(st.Height)*0.12)))
+		}
+		fmt.Fprintf(&b, "Style: watermark,%s,%d,&H%02XFFFFFF,&H000000FF,&H%02X000000,&H80000000,-1,0,0,0,100,100,0,0,1,%d,1,%d,%d,%d,%d,1\n",
+			assStyleName(st.Font), wmSize, alpha, outAlpha, wmOutline, align, wmMarginH, wmMarginH, wmMarginV)
+	}
+	b.WriteByte('\n')
 	b.WriteString("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
 	for _, s := range segs {
 		text := assText(s.Text)
@@ -232,12 +280,19 @@ func TimelineASS(segs []Segment, titles []Title, fps int, st Style) string {
 		case "top":
 			align, y = 8, margin
 		case "bottom":
-			align, y = 2, st.Height-margin
+			bottomMargin := margin
+			if st.Height > st.Width {
+				bottomMargin = int(math.Round(float64(st.Height) * .18))
+			}
+			align, y = 2, st.Height-bottomMargin
 		}
 		start := float64(t.StartFrame*100/fps) / 100
 		end := float64(t.EndFrame*100/fps) / 100
 		fmt.Fprintf(&b, "Dialogue: 1,%s,%s,%s,,0,0,0,,{\\an%d\\pos(%d,%d)}%s\n",
 			assTime(start), assTime(max(end, start+.01)), style, align, st.Width/2, y, assText(t.Text))
+	}
+	if wmClean != "" {
+		fmt.Fprintf(&b, "Dialogue: 2,0:00:00.00,9:59:59.00,watermark,,0,0,0,,%s\n", wmClean)
 	}
 	return b.String()
 }

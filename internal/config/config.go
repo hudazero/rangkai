@@ -51,13 +51,18 @@ type AI struct {
 	// LLMModel dipakai untuk menilai kecocokan sambungan antar klip. Penilaian
 	// hanya aktif bila STTModel juga diisi, karena yang dinilai adalah
 	// transkrip ucapan.
-	LLMModel string
+	LLMModel      string
+	VisionModel   string
+	VisionMode    string
+	FallbackModel string
 	// STTModel dipakai untuk transkrip suara lewat /audio/transcriptions.
-	STTModel string
+	STTModel   string
+	STTBaseURL string
+	STTAPIKey  string
 }
 
 // Enabled melaporkan apakah fitur AI dinyalakan.
-func (a AI) Enabled() bool { return a.BaseURL != "" }
+func (a AI) Enabled() bool { return a.BaseURL != "" || a.STTBaseURL != "" }
 
 // LogValue menampilkan konfigurasi AI di log tanpa membocorkan API key.
 func (a AI) LogValue() slog.Value {
@@ -65,12 +70,25 @@ func (a AI) LogValue() slog.Value {
 	if a.APIKey != "" {
 		key = "ada"
 	}
-	return slog.GroupValue(
+	attrs := []slog.Attr{
 		slog.String("base_url", logURL(a.BaseURL)),
 		slog.String("llm", a.LLMModel),
 		slog.String("stt", a.STTModel),
-		slog.String("api_key", key),
-	)
+	}
+	if a.STTBaseURL != "" {
+		attrs = append(attrs, slog.String("stt_base_url", logURL(a.STTBaseURL)))
+	}
+	if a.VisionModel != "" {
+		attrs = append(attrs, slog.String("vision", a.VisionModel))
+	}
+	if a.VisionMode != "" {
+		attrs = append(attrs, slog.String("vision_mode", a.VisionMode))
+	}
+	if a.FallbackModel != "" {
+		attrs = append(attrs, slog.String("fallback", a.FallbackModel))
+	}
+	attrs = append(attrs, slog.String("api_key", key))
+	return slog.GroupValue(attrs...)
 }
 
 func logURL(raw string) string {
@@ -106,13 +124,22 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	if workers > 32 {
+		return Config{}, fmt.Errorf("RANGKAI_WORKERS terlalu besar (maksimal 32)")
+	}
 	maxUploadMB, err := getInt("RANGKAI_MAX_UPLOAD_MB", 4096)
 	if err != nil {
 		return Config{}, err
 	}
+	if maxUploadMB > 1<<20 {
+		return Config{}, fmt.Errorf("RANGKAI_MAX_UPLOAD_MB terlalu besar (maksimal %d)", 1<<20)
+	}
 	minFreeMB, err := getNonNegativeInt("RANGKAI_MIN_FREE_MB", 1024)
 	if err != nil {
 		return Config{}, err
+	}
+	if minFreeMB > 1<<20 {
+		return Config{}, fmt.Errorf("RANGKAI_MIN_FREE_MB terlalu besar (maksimal %d)", 1<<20)
 	}
 
 	cfg := Config{
@@ -152,6 +179,11 @@ func allowedHosts(env, addr string) []string {
 		}
 	}
 	for _, f := range strings.FieldsFunc(env, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
+		if strings.Contains(f, "://") {
+			if u, err := url.Parse(f); err == nil && u.Host != "" {
+				f = u.Host
+			}
+		}
 		if h, _, err := net.SplitHostPort(f); err == nil {
 			f = h
 		}
@@ -167,16 +199,37 @@ func allowedHosts(env, addr string) []string {
 // dan variabel AI lainnya diabaikan.
 func loadAI() (AI, error) {
 	ai := AI{
-		BaseURL:  strings.TrimRight(strings.TrimSpace(os.Getenv("RANGKAI_AI_BASE_URL")), "/"),
-		APIKey:   strings.TrimSpace(os.Getenv("RANGKAI_AI_API_KEY")),
-		LLMModel: strings.TrimSpace(os.Getenv("RANGKAI_LLM_MODEL")),
-		STTModel: strings.TrimSpace(os.Getenv("RANGKAI_STT_MODEL")),
+		BaseURL:     strings.TrimRight(strings.TrimSpace(os.Getenv("RANGKAI_AI_BASE_URL")), "/"),
+		APIKey:      strings.TrimSpace(os.Getenv("RANGKAI_AI_API_KEY")),
+		LLMModel:    strings.TrimSpace(os.Getenv("RANGKAI_LLM_MODEL")),
+		VisionModel:   strings.TrimSpace(os.Getenv("RANGKAI_VISION_MODEL")),
+		VisionMode:    strings.ToLower(strings.TrimSpace(os.Getenv("RANGKAI_VISION_MODE"))),
+		FallbackModel: strings.TrimSpace(os.Getenv("RANGKAI_FALLBACK_MODEL")),
+		STTModel:    strings.TrimSpace(os.Getenv("RANGKAI_STT_MODEL")),
+		STTBaseURL:  strings.TrimRight(strings.TrimSpace(os.Getenv("RANGKAI_STT_BASE_URL")), "/"),
+		STTAPIKey:   strings.TrimSpace(os.Getenv("RANGKAI_STT_API_KEY")),
 	}
-	if ai.BaseURL == "" {
+	if !ai.Enabled() {
 		return AI{}, nil
 	}
-	if _, err := parseHTTPURL(ai.BaseURL); err != nil {
-		return AI{}, fmt.Errorf("RANGKAI_AI_BASE_URL %w; contoh yang benar: http://127.0.0.1:20128/v1", err)
+	if ai.VisionMode != "" && ai.VisionMode != "sheet" && ai.VisionMode != "video" {
+		return AI{}, fmt.Errorf("RANGKAI_VISION_MODE tidak valid; pilih sheet atau video")
+	}
+	if ai.BaseURL != "" {
+		if _, err := parseHTTPURL(ai.BaseURL); err != nil {
+			return AI{}, fmt.Errorf("RANGKAI_AI_BASE_URL %w; contoh yang benar: http://127.0.0.1:20128/v1", err)
+		}
+	}
+	if ai.STTBaseURL != "" {
+		if _, err := parseHTTPURL(ai.STTBaseURL); err != nil {
+			return AI{}, fmt.Errorf("RANGKAI_STT_BASE_URL tidak valid; contoh yang benar: https://api.groq.com/openai/v1")
+		}
+	}
+	if ai.BaseURL == "" {
+		if ai.STTModel == "" {
+			return AI{}, fmt.Errorf("RANGKAI_STT_BASE_URL di-set tetapi RANGKAI_STT_MODEL kosong")
+		}
+		return ai, nil
 	}
 	if ai.LLMModel == "" && ai.STTModel == "" {
 		return AI{}, fmt.Errorf("RANGKAI_AI_BASE_URL di-set tetapi RANGKAI_LLM_MODEL dan RANGKAI_STT_MODEL kosong; isi minimal salah satu")
@@ -192,7 +245,7 @@ func getenv(key, fallback string) string {
 }
 
 func getInt(key string, fallback int) (int, error) {
-	v := os.Getenv(key)
+	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
 		return fallback, nil
 	}
@@ -205,7 +258,7 @@ func getInt(key string, fallback int) (int, error) {
 
 // getNonNegativeInt seperti getInt tetapi menerima 0 (biasanya berarti "mati").
 func getNonNegativeInt(key string, fallback int) (int, error) {
-	v := os.Getenv(key)
+	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
 		return fallback, nil
 	}

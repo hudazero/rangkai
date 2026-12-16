@@ -261,19 +261,17 @@ func (v agentStateView) wantFase(t *testing.T, want string) {
 	}
 }
 
-// pendingProposal memulai giliran yang berhenti di satu usulan potong_klip
-// untuk klip H1 proyek. Mengembalikan giliran dan usulannya.
 func (e *testEnv) pendingProposal(t *testing.T, fake *scriptAI, projectID int64) (store.AgentRun, store.AgentEffect) {
 	t.Helper()
-	fake.push(toolCall("potong_klip", `{"klip":"H1","buang_awal":1}`))
+	fake.push(toolCall("susun_draf", `{"nama":"Draf Uji","alasan":"uji alur","segmen":[{"klip":"H1"}]}`))
 	var msg messageResp
-	decode(t, e.sendMessage(t, projectID, `{"teks":"potong awal H1 satu detik"}`, http.StatusAccepted), &msg)
+	decode(t, e.sendMessage(t, projectID, `{"teks":"susun draf dari H1"}`, http.StatusAccepted), &msg)
 	run := e.waitRunStatus(t, msg.Run.ID, store.RunMenunggu)
 	effs, err := e.st.RunEffects(context.Background(), run.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(effs) != 1 || effs[0].Status != store.EffectDiusulkan || effs[0].Tool != "potong_klip" {
+	if len(effs) != 1 || effs[0].Status != store.EffectDiusulkan || effs[0].Tool != "susun_draf" {
 		t.Fatalf("usulan: %+v", effs)
 	}
 	return run, effs[0]
@@ -433,7 +431,7 @@ func TestAgentProposalFlow(t *testing.T) {
 	fake := &scriptAI{}
 	e := newEnv(t, 1<<20, withAgent(t, fake))
 	p := e.createProject(t)
-	h1 := e.agentClip(t, p.ID, store.SegmentHook)
+	_ = e.agentClip(t, p.ID, store.SegmentHook)
 	other := e.createProject(t)
 
 	run, eff := e.pendingProposal(t, fake, p.ID)
@@ -488,13 +486,13 @@ func TestAgentProposalFlow(t *testing.T) {
 	if s := e.effectStatus(t, eff); s != store.EffectSelesai {
 		t.Fatalf("usulan sesudah dijalankan: %s", s)
 	}
-	if c, _ := e.st.GetClip(ctx, h1.ID); c.Status != store.ClipQueued {
-		t.Fatalf("klip harus antre normalisasi ulang: %s", c.Status)
+	drafts, err := e.st.ListDrafts(ctx, p.ID)
+	if err != nil || len(drafts) != 1 {
+		t.Fatalf("draf tersimpan sesudah dijalankan = %+v, err = %v", drafts, err)
 	}
 	rec = answer(p.ID, eff.ID, `{"keputusan":"batal"}`)
 	wantStatus(t, rec, http.StatusConflict)
 	wantError(t, rec.Result(), "Usulan ini sudah tidak berlaku.")
-	e.finishAgentClips(t)
 
 	// replace_pending: usulan lama dibatalkan, giliran baru dimulai.
 	run2, eff2 := e.pendingProposal(t, fake, p.ID)

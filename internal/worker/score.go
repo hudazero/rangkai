@@ -132,6 +132,13 @@ func (w *Worker) nextScore(ctx context.Context) bool {
 		rankFirst = !failing
 	}
 	switch {
+	case len(w.visionJobs) > 0:
+		job := w.visionJobs[0]
+		w.visionJobs = w.visionJobs[1:]
+		w.describeOne(ctx, job)
+		if len(w.visionJobs) == 0 || !w.visionReady() {
+			w.scoreDirty.Store(true)
+		}
 	case rankFirst:
 		job := w.rankJobs[0]
 		w.rankJobs = w.rankJobs[1:]
@@ -143,13 +150,6 @@ func (w *Worker) nextScore(ctx context.Context) bool {
 		job := w.scoreJobs[0]
 		w.scoreJobs = w.scoreJobs[1:]
 		w.scoreOne(ctx, job)
-	case len(w.visionJobs) > 0:
-		job := w.visionJobs[0]
-		w.visionJobs = w.visionJobs[1:]
-		w.describeOne(ctx, job)
-		if len(w.visionJobs) == 0 || !w.visionReady() {
-			w.scoreDirty.Store(true)
-		}
 	default:
 		return false
 	}

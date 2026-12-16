@@ -17,6 +17,7 @@ import (
 	"rangkai/internal/config"
 	"rangkai/internal/dedup"
 	"rangkai/internal/media"
+	"rangkai/internal/score"
 	"rangkai/internal/storage"
 	"rangkai/internal/store"
 	"rangkai/internal/worker"
@@ -108,6 +109,9 @@ func run(log *slog.Logger) error {
 	// belum punya transkrip (misalnya diupload saat STT belum diisi) ikut
 	// diantrikan.
 	aiClient := ai.New(cfg.AI, nil)
+	if aiClient != nil {
+		aiClient.SetFFmpegPath(tools.FFmpeg)
+	}
 	if err := st.RecoverTranscripts(ctx, aiClient.STTEnabled()); err != nil {
 		return err
 	}
@@ -130,9 +134,11 @@ func run(log *slog.Logger) error {
 	}
 
 	var scorer worker.PairScorer // tetap nil bila tidak aktif, bukan *ai.Client nil
+	var draftRanker score.DraftRanker
 	scoreVersion, rankVersion := "", ""
 	if aiClient.LLMEnabled() {
 		scorer = aiClient
+		draftRanker = aiClient
 		scoreVersion = aiClient.ScoreVersion()
 		rankVersion = aiClient.RankVersion()
 		// Pasangan yang gagal dinilai saat server sebelumnya dicoba lagi.
@@ -194,7 +200,7 @@ func run(log *slog.Logger) error {
 			Queue:        w,
 			Renderer:     rs,
 			Looks:        checker,
-			DraftRanker:  aiClient,
+			DraftRanker:  draftRanker,
 			Tools:        tools,
 			ScoreVersion: scoreVersion,
 			RankVersion:  rankVersion,
@@ -221,7 +227,7 @@ func run(log *slog.Logger) error {
 			LLMEnabled:     aiClient.LLMEnabled(),
 			ScoreVersion:   scoreVersion,
 			RankVersion:    rankVersion,
-			DraftRanker:    aiClient,
+			DraftRanker:    draftRanker,
 			Static:         web.Static(),
 			AllowedHosts:   cfg.AllowedHosts,
 			Agent:          runner,

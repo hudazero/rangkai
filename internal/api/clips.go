@@ -73,6 +73,9 @@ func (s *server) handleUploadClips(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		// Klip yang sudah selesai diupload tetap disimpan walau file berikutnya gagal.
 		if len(clips) > 0 {
+			if s.LLMEnabled && s.ScoreVersion != "" {
+				_ = s.Store.SetDraftAI(context.WithoutCancel(ctx), id)
+			}
 			s.Worker.Wake()
 		}
 	}()
@@ -164,9 +167,17 @@ func mbText(b uint64) string {
 func (s *server) saveUpload(r *http.Request, projectID int64, seg store.Segment, part *multipart.Part) (store.Clip, error) {
 	ctx := r.Context()
 	name := cleanFilename(part.FileName())
+	if r.ContentLength < 0 && s.MinFreeBytes > 0 {
+		if msg := s.checkDiskForUpload(0); msg != "" {
+			return store.Clip{}, errInsufficientDisk{msg}
+		}
+	}
 
 	c, err := s.Store.CreateClip(ctx, projectID, seg, name)
 	if err != nil {
+		if _, perr := s.Store.GetProject(context.WithoutCancel(ctx), projectID); errors.Is(perr, store.ErrNotFound) {
+			return store.Clip{}, store.ErrNotFound
+		}
 		return store.Clip{}, err
 	}
 	clipID := c.ID // c ditimpa hasil MarkClipUploaded, jadi simpan ID-nya di sini
@@ -200,9 +211,17 @@ func (s *server) saveUpload(r *http.Request, projectID int64, seg store.Segment,
 	if size == 0 {
 		return fail(errEmptyFile{name})
 	}
+	if r.ContentLength < 0 && s.MinFreeBytes > 0 {
+		if msg := s.checkDiskForUpload(0); msg != "" {
+			return fail(errInsufficientDisk{msg})
+		}
+	}
 
 	c, err = s.Store.MarkClipUploaded(ctx, clipID, size, hex.EncodeToString(hash.Sum(nil)))
 	if err != nil {
+		if _, perr := s.Store.GetProject(context.WithoutCancel(ctx), projectID); errors.Is(perr, store.ErrNotFound) {
+			return fail(store.ErrNotFound)
+		}
 		return fail(err)
 	}
 	return c, nil
@@ -212,15 +231,24 @@ type errEmptyFile struct{ name string }
 
 func (e errEmptyFile) Error() string { return fmt.Sprintf("File %q kosong.", e.name) }
 
+type errInsufficientDisk struct{ msg string }
+
+func (e errInsufficientDisk) Error() string { return e.msg }
+
 func (s *server) writeUploadError(w http.ResponseWriter, err error) {
 	var tooBig *http.MaxBytesError
 	var empty errEmptyFile
+	var noDisk errInsufficientDisk
 	switch {
 	case errors.As(err, &tooBig):
 		s.writeError(w, http.StatusRequestEntityTooLarge,
 			fmt.Sprintf("Upload terlalu besar. Maksimal %d MB per upload.", tooBig.Limit>>20))
 	case errors.As(err, &empty):
 		s.writeError(w, http.StatusBadRequest, empty.Error())
+	case errors.As(err, &noDisk):
+		s.writeError(w, http.StatusInsufficientStorage, noDisk.msg)
+	case errors.Is(err, store.ErrNotFound):
+		s.writeError(w, http.StatusNotFound, "Proyek tidak ditemukan.")
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		s.writeError(w, http.StatusBadRequest, "Upload terputus sebelum selesai.")
 	default:
@@ -329,5 +357,6 @@ func (s *server) handleNotDuplicate(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err, "Klip tidak ditemukan.")
 		return
 	}
+	s.Worker.Wake()
 	s.writeJSON(w, http.StatusOK, c)
 }

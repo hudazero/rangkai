@@ -3,6 +3,9 @@ package media
 import (
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"math"
 	"os"
 	"os/exec"
@@ -12,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"rangkai/internal/subtitle"
 )
 
 func TestParseProbePhoneVideo(t *testing.T) {
@@ -388,4 +393,124 @@ func streamDurations(t *testing.T, ctx context.Context, tools Tools, path string
 		}
 	}
 	return video, audio
+}
+
+func TestRenderTimelineWithWatermarkFFmpeg(t *testing.T) {
+	if testing.Short() {
+		t.Skip("butuh ffmpeg; dilewati dengan -short")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	tools, err := FindTools(ctx, "ffmpeg", "ffprobe")
+	if err != nil {
+		t.Skipf("ffmpeg tidak tersedia: %v", err)
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "raw.mp4")
+	if out, err := exec.CommandContext(ctx, tools.FFmpeg,
+		"-hide_banner", "-v", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=360x640:rate=30:duration=1.5",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1.5",
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-ac", "1", src,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("membuat video uji: %v\n%s", err, out)
+	}
+	p, err := tools.Probe(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	norm := filepath.Join(dir, "norm.mp4")
+	plan, err := tools.Plan(ctx, src, p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tools.Normalize(ctx, src, norm, p, plan, NormalizeOptions{Width: 360, Height: 640, FPS: 30}); err != nil {
+		t.Fatal(err)
+	}
+	assPath := filepath.Join(dir, "wm.ass")
+	assText := subtitle.TimelineASSWithWatermark(nil, nil, &subtitle.WatermarkText{
+		Text: "@detogreen.id", Position: "top-left", Opacity: 70,
+	}, 30, subtitle.StyleFor(360, 640))
+	if err := os.WriteFile(assPath, []byte(assText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logoPath := filepath.Join(dir, "logo.png")
+	img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
+	for y := 4; y < 28; y++ {
+		for x := 4; x < 28; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: 120, G: 200, B: 140, A: 220})
+		}
+	}
+	lf, err := os.Create(logoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(lf, img); err != nil {
+		t.Fatal(err)
+	}
+	_ = lf.Close()
+
+	outMP4 := filepath.Join(dir, "watermarked.mp4")
+	if err := tools.RenderTimelineWithWatermark(ctx, []TimelineSegment{{
+		VideoRange: VideoRange{Path: norm, In: 0, Out: 45},
+		Volume:     1,
+	}}, 30, assPath, &WatermarkLogo{
+		Path: logoPath, Position: "bottom-right", Opacity: 65, TargetPx: 48,
+	}, outMP4); err != nil {
+		t.Fatalf("RenderTimelineWithWatermark error = %v", err)
+	}
+	gp, err := tools.Probe(ctx, outMP4)
+	if err != nil || gp.Width != 360 || gp.Height != 640 || !gp.HasAudio() {
+		t.Fatalf("hasil render watermark = %+v err=%v", gp, err)
+	}
+	vd, ad := streamDurations(t, ctx, tools, outMP4)
+	if math.Abs(vd-1.5) > 0.1 || math.Abs(ad-vd) > 0.1 {
+		t.Fatalf("durasi video=%.3f audio=%.3f, ingin ~1.5s", vd, ad)
+	}
+}
+
+func TestVisionVideo(t *testing.T) {
+	if testing.Short() {
+		t.Skip("butuh ffmpeg; dilewati dengan -short")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	tools, err := FindTools(ctx, "ffmpeg", "ffprobe")
+	if err != nil {
+		t.Skipf("ffmpeg tidak tersedia: %v", err)
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "clip720.mp4")
+	if out, err := exec.CommandContext(ctx, tools.FFmpeg,
+		"-hide_banner", "-v", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=720x1280:rate=30:duration=1.5",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1.5",
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-ac", "1", src,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("membuat video uji: %v\n%s", err, out)
+	}
+
+	data, err := tools.VisionVideo(ctx, src, 1.5)
+	if err != nil {
+		t.Fatalf("VisionVideo err = %v", err)
+	}
+	if len(data) <= 1000 || len(data) > maxVisionVideoBytes {
+		t.Fatalf("ukuran data = %d byte", len(data))
+	}
+
+	outPath := filepath.Join(dir, "vision.mp4")
+	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gp, err := tools.Probe(ctx, outPath)
+	if err != nil {
+		t.Fatalf("Probe err = %v", err)
+	}
+	if gp.Width <= 0 || gp.Width > 540 || gp.Height <= 0 || gp.HasAudio() {
+		t.Fatalf("probe video cuplikan = %+v", gp)
+	}
 }

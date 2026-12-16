@@ -94,6 +94,16 @@ func (c *Client) ScoreVersion() string {
 	if !c.LLMEnabled() {
 		return ""
 	}
+	vm := c.visionModel
+	if vm == "" {
+		vm = c.llmModel
+	}
+	if c.visionMode == "video" {
+		return PairPromptVersion + "|" + c.llmModel + "|" + vm + ":video-v2"
+	}
+	if c.visionModel != "" && c.visionModel != c.llmModel {
+		return PairPromptVersion + "|" + c.llmModel + "|" + c.visionModel
+	}
 	return PairPromptVersion + "|" + c.llmModel
 }
 
@@ -108,7 +118,11 @@ func (c *Client) ScorePair(ctx context.Context, in PairInput) ([]PairIssue, erro
 		{Role: "system", Content: PairSystemPrompt},
 		{Role: "user", Content: pairUserMessage(in), Image: in.Boundary},
 	}
-	content, err := c.chatJSON(ctx, msgs)
+	send := c.chatJSON
+	if in.Boundary != "" {
+		send = c.chatVisionJSON
+	}
+	content, err := send(ctx, msgs)
 	if err != nil && !errors.Is(err, ErrBadAnswer) {
 		return nil, err
 	}
@@ -128,7 +142,7 @@ func (c *Client) ScorePair(ctx context.Context, in PairInput) ([]PairIssue, erro
 			chatMessage{Role: "user", Content: pairRepairPrompt},
 		)
 	}
-	content, err = c.chatJSON(ctx, msgs)
+	content, err = send(ctx, msgs)
 	if err != nil {
 		return nil, err
 	}

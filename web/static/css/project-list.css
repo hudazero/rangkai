@@ -1,22 +1,72 @@
-.create-form {
+.home {
   display: grid;
-  grid-template-columns: 2fr 2fr 1fr auto;
-  gap: .75rem;
-  align-items: end;
+  grid-template-columns: 340px minmax(0, 1fr);
+  gap: var(--s-6);
+  align-items: start;
 }
-.create-form label { display: grid; gap: .3rem; font-size: .9rem; }
-.create-form .full { grid-column: 1 / -1; margin: 0; }
-.create-form label.check { display: flex; align-items: center; gap: .5rem; }
-.check input { width: auto; margin: 0; }
+.home.is-empty {
+  grid-template-columns: minmax(0, 420px);
+  justify-content: center;
+  padding-top: 8vh;
+}
+.home .card { padding: var(--s-5); }
+.home h2 { margin-bottom: var(--s-4); }
 
-.project-grid {
+.create-form { display: grid; gap: var(--s-4); }
+.create-form label:not(.check) {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: .75rem;
+  gap: 6px;
+  font-size: .86rem;
+  color: var(--text-2);
 }
-.project-card { display: grid; gap: .2rem; color: var(--text); }
-.project-card:hover { border-color: var(--accent); text-decoration: none; }
+.create-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 7rem;
+  gap: var(--s-3);
+}
+
+.project-rows { display: grid; }
+.project-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--s-4);
+  padding: var(--s-3) var(--s-2);
+  border-top: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  color: var(--text);
+  transition: background .15s;
+}
+.project-row:first-child { border-top: 0; }
+.project-row strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.project-spec {
+  font-variant-numeric: tabular-nums;
+  padding: 2px var(--s-2);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: .78rem;
+  white-space: nowrap;
+}
+.project-date {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+.project-row:hover {
+  text-decoration: none;
+  background: rgb(255 255 255 / .03);
+}
+.project-row:hover strong { color: var(--accent); }
 
 @media (max-width: 860px) {
-  .create-form { grid-template-columns: 1fr; }
+  .home { grid-template-columns: minmax(0, 1fr); }
+  .project-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .project-date { display: none; }
 }

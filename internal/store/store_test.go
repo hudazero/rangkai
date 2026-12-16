@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -584,5 +585,200 @@ func TestDraftAIProjects(t *testing.T) {
 	}
 	if _, found, err := st.FindDraftRank(ctx, drafts.ID, "kunci"); err != nil || found {
 		t.Fatalf("penilaian proyek lain terbaca: %v, %v", found, err)
+	}
+}
+
+func TestScriptBriefsAndProjectLink(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+
+	list, err := st.ListScriptBriefs(ctx)
+	if err != nil || len(list) != 0 {
+		t.Fatalf("ListScriptBriefs awal = %+v, %v", list, err)
+	}
+
+	b, err := st.CreateScriptBrief(ctx, ScriptBriefInput{
+		Title:    "DetoGreen Affiliate",
+		Product:  "DetoGreen",
+		Audience: "Pekerja kantoran",
+		Tone:     "Santai persuasif",
+		Notes:    "Rekam nyata di dapur atau ruang tamu.",
+		Takes: ScriptTakes{
+			Hooks:  []ScriptTake{{Script: "Sering begah habis makan siang?", Visual: "Pegang perut sambil tunjuk kaleng teh"}},
+			Bodies: []ScriptTake{{Visual: "Tuang seduhan teh hangat ke cangkir kaca", DurationSec: 6}},
+			CTAs:   []ScriptTake{{Script: "Coba DetoGreen hari ini lewat keranjang kuning.", Visual: "Angkat kemasan dekat kamera"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.ID == 0 || b.Takes.Hooks[0].Label != "H1" || b.Takes.Bodies[0].Label != "B1" || b.Takes.CTAs[0].Label != "C1" {
+		t.Fatalf("CreateScriptBrief = %+v", b)
+	}
+	if b.Takes.Hooks[0].DurationSec < 3 || b.Takes.Bodies[0].DurationSec != 6 {
+		t.Fatalf("durasi take = %+v", b.Takes)
+	}
+
+	b2, err := st.UpdateScriptBrief(ctx, b.ID, ScriptBriefInput{
+		Title:   "DetoGreen Revisi",
+		Product: "DetoGreen",
+		Takes: ScriptTakes{
+			Hooks: []ScriptTake{
+				{Script: "Perut terasa penuh?", Visual: "Close-up cangkir teh"},
+				{Script: "Ritual sore paling ringan!", Visual: "Aduk teh perlahan"},
+			},
+			CTAs: []ScriptTake{{Script: "Klik keranjang sekarang.", Visual: "Tunjuk pojok kiri bawah"}},
+		},
+	})
+	if err != nil || b2.Title != "DetoGreen Revisi" || len(b2.Takes.Hooks) != 2 || len(b2.Takes.Bodies) != 0 || b2.Takes.Bodies == nil {
+		t.Fatalf("UpdateScriptBrief = %+v, err = %v", b2, err)
+	}
+
+	list, err = st.ListScriptBriefs(ctx)
+	if err != nil || len(list) != 1 || list[0].Title != "DetoGreen Revisi" {
+		t.Fatalf("ListScriptBriefs = %+v, err = %v", list, err)
+	}
+
+	p, err := st.CreateProject(ctx, NewProject{Name: "DetoGreen Vid", Width: 1080, Height: 1920, FPS: 30, TrimSilence: true, BriefID: &b.ID})
+	if err != nil || p.BriefID == nil || *p.BriefID != b.ID {
+		t.Fatalf("CreateProject dengan BriefID = %+v, err = %v", p, err)
+	}
+
+	p, err = st.SetProjectBrief(ctx, p.ID, nil)
+	if err != nil || p.BriefID != nil {
+		t.Fatalf("SetProjectBrief nil = %+v, err = %v", p, err)
+	}
+	p, err = st.SetProjectBrief(ctx, p.ID, &b.ID)
+	if err != nil || p.BriefID == nil || *p.BriefID != b.ID {
+		t.Fatalf("SetProjectBrief id = %+v, err = %v", p, err)
+	}
+	if _, err := st.SetProjectBrief(ctx, 99999, &b.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetProjectBrief proyek salah = %v, ingin ErrNotFound", err)
+	}
+
+	if err := st.DeleteScriptBrief(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteScriptBrief(ctx, b.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteScriptBrief ulang = %v, ingin ErrNotFound", err)
+	}
+	if _, err := st.GetScriptBrief(ctx, b.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetScriptBrief terhapus = %v, ingin ErrNotFound", err)
+	}
+	gotProj, err := st.GetProject(ctx, p.ID)
+	if err != nil || gotProj.BriefID != nil {
+		t.Fatalf("ON DELETE SET NULL gagal: %+v, err = %v", gotProj, err)
+	}
+}
+
+func TestReplaceMatrixDraftsEmptyAllowed(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+	p := mustProject(t, st)
+	h1 := mustClip(t, st, p.ID, SegmentHook)
+	b1 := mustClip(t, st, p.ID, SegmentBody)
+	mustReady(t, st, h1.ID, ClipMedia{DurationSec: 3})
+	mustReady(t, st, b1.ID, ClipMedia{DurationSec: 3})
+	c1, err := st.GetClip(ctx, h1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := st.GetClip(ctx, b1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	saved, err := st.ReplaceMatrixDrafts(ctx, p.ID, []Draft{{
+		Name:        "H1+B1",
+		ComboKey:    "1-2",
+		Score:       88,
+		Recommended: true,
+		Reason:      "Nyambung",
+		Segments: []DraftSegment{
+			{DraftCut: DraftCut{ClipID: h1.ID, MediaRevision: c1.MediaRevision, InFrame: 0, OutFrame: 90, Volume: 1}},
+			{DraftCut: DraftCut{ClipID: b1.ID, MediaRevision: c2.MediaRevision, InFrame: 0, OutFrame: 90, Volume: 1}},
+		},
+	}}, `{"ringkasan":"Awal"}`)
+	if err != nil || len(saved) != 1 {
+		t.Fatalf("ReplaceMatrixDrafts isi = %+v, err = %v", saved, err)
+	}
+
+	empty, err := st.ReplaceMatrixDrafts(ctx, p.ID, nil, `{"ringkasan":"Semua ditolak","ditolak":[{"target":"H1+B1","alasan":"Bentrok"}]}`)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("ReplaceMatrixDrafts kosong = %+v, err = %v", empty, err)
+	}
+	list, err := st.ListDrafts(ctx, p.ID)
+	if err != nil || len(list) != 0 {
+		t.Fatalf("ListDrafts setelah kosong = %+v, err = %v", list, err)
+	}
+	gotProj, err := st.GetProject(ctx, p.ID)
+	if err != nil || gotProj.MatrixBrief == "" || gotProj.DraftAIAt == nil {
+		t.Fatalf("proyek setelah matrix kosong = %+v, err = %v", gotProj, err)
+	}
+	if _, err := st.ReplaceMatrixDrafts(ctx, 999999, nil, `{}`); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("proyek tidak ada err = %v, ingin ErrNotFound", err)
+	}
+}
+
+func TestProjectBrandingAndWatermarkKey(t *testing.T) {
+	st := openTest(t)
+	ctx := context.Background()
+	p := mustProject(t, st)
+	if p.WatermarkKind != "none" || p.WatermarkPos != "top-right" || p.WatermarkOpacity != 75 || p.WatermarkLogoRev != 0 || p.WatermarkKey() != "" {
+		t.Fatalf("default branding = %+v, key=%q", p, p.WatermarkKey())
+	}
+
+	h1 := mustClip(t, st, p.ID, SegmentHook)
+	mustReady(t, st, h1.ID, ClipMedia{DurationSec: 2})
+	c1, err := st.GetClip(ctx, h1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := st.SaveDraft(ctx, p.ID, Draft{
+		Name: "Draf Uji",
+		Segments: []DraftSegment{
+			{DraftCut: DraftCut{ClipID: c1.ID, MediaRevision: c1.MediaRevision, InFrame: 0, OutFrame: 60, Volume: 1}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lblPlain, queued, err := st.QueueDraft(ctx, p.ID, d.ID, d.Revision, false)
+	if err != nil || !queued || lblPlain != fmt.Sprintf("D%d-v%d", d.ID, d.Revision) {
+		t.Fatalf("QueueDraft polos = %q queued=%v err=%v", lblPlain, queued, err)
+	}
+
+	if _, err := st.UpdateProjectBranding(ctx, p.ID, ProjectBranding{WatermarkKind: "logo", WatermarkPos: "top-right", WatermarkOpacity: 75}); !errors.Is(err, ErrNoWatermarkLogo) {
+		t.Fatalf("logo tanpa upload err = %v, ingin ErrNoWatermarkLogo", err)
+	}
+
+	p, err = st.UpdateProjectBranding(ctx, p.ID, ProjectBranding{
+		WatermarkKind:    "text",
+		WatermarkText:    "@tokokamu",
+		WatermarkPos:     "bottom-left",
+		WatermarkOpacity: 60,
+		BrandName:        "@brandresmi",
+		BrandProduct:     "DetoGreen",
+		BrandHashtags:    "#detogreen",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wmKey := p.WatermarkKey()
+	if len(wmKey) != 8 {
+		t.Fatalf("WatermarkKey = %q, ingin 8 hex", wmKey)
+	}
+	lblWM, queued, err := st.QueueDraft(ctx, p.ID, d.ID, d.Revision, false)
+	if err != nil || !queued || lblWM != fmt.Sprintf("D%d-v%d-W%s", d.ID, d.Revision, wmKey) {
+		t.Fatalf("QueueDraft watermark = %q queued=%v err=%v", lblWM, queued, err)
+	}
+
+	p, err = st.BumpWatermarkLogo(ctx, p.ID)
+	if err != nil || p.WatermarkKind != "logo" || p.WatermarkLogoRev != 1 || p.WatermarkKey() == wmKey {
+		t.Fatalf("BumpWatermarkLogo = %+v key=%q (lama %q) err=%v", p, p.WatermarkKey(), wmKey, err)
+	}
+	p, err = st.ClearWatermarkLogo(ctx, p.ID)
+	if err != nil || p.WatermarkKind != "none" || p.WatermarkLogoRev != 0 || p.WatermarkKey() != "" {
+		t.Fatalf("ClearWatermarkLogo = %+v key=%q err=%v", p, p.WatermarkKey(), err)
 	}
 }

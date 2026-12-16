@@ -15,6 +15,11 @@ import (
 
 const maxVisionRejects = 3
 
+type videoDescriber interface {
+	NativeVideoEnabled() bool
+	DescribeClipVideo(ctx context.Context, video []byte, duration float64, times []float64) (ai.Visual, error)
+}
+
 type visionJob struct {
 	projectID, id, revision int64
 	duration                float64
@@ -167,11 +172,38 @@ func (w *Worker) describeOne(ctx context.Context, job visionJob) {
 		w.skipVision(job, false)
 		return
 	}
-	call, cancel := context.WithTimeout(ctx, scoreTimeout)
-	v, err := w.describer.DescribeClip(call, sheet, times)
-	cancel()
-	if ctx.Err() != nil {
-		return
+	var v ai.Visual
+	usedVideo := false
+	if vd, ok := w.describer.(videoDescriber); ok && vd.NativeVideoEnabled() {
+		vextract, vcancel := context.WithTimeout(ctx, visualTimeout)
+		videoMP4, verr := w.tools.VisionVideo(vextract, path, job.duration)
+		vcancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if verr != nil {
+			log.Warn("gagal membuat video AI, memakai cuplikan gambar", "err", redactRoot(verr.Error(), w.layout.Root))
+		} else {
+			call, cancel := context.WithTimeout(ctx, scoreTimeout)
+			v, err = vd.DescribeClipVideo(call, videoMP4, job.duration, times)
+			cancel()
+			if ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, ai.ErrNoVideo) || apiStatus(err) == http.StatusRequestEntityTooLarge {
+				log.Info("model menolak video klip, memakai cuplikan gambar")
+			} else {
+				usedVideo = true
+			}
+		}
+	}
+	if !usedVideo {
+		call, cancel := context.WithTimeout(ctx, scoreTimeout)
+		v, err = w.describer.DescribeClip(call, sheet, times)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
 	}
 	switch {
 	case errors.Is(err, ai.ErrNoVision):
