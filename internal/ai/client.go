@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -22,6 +23,12 @@ import (
 
 	"rangkai/internal/config"
 )
+
+type apiKeySlot struct {
+	key           string
+	inflight      atomic.Int64
+	cooldownUntil atomic.Int64
+}
 
 const (
 	// defaultTimeout membatasi satu permintaan HTTP, termasuk unggah audio.
@@ -36,18 +43,24 @@ const (
 
 // Client memanggil endpoint gaya OpenAI di BaseURL.
 type Client struct {
-	baseURL  string
-	apiKey      string
-	sttBaseURL  string
-	sttAPIKey   string
-	sttBasePath string
-	sttModel    string
+	baseURL       string
+	apiKey        string
+	keyPool       []apiKeySlot
+	keyCursor     atomic.Uint64
+	sttBaseURL    string
+	sttAPIKey     string
+	sttSharesPool bool
+	secrets       []string
+	sttBasePath   string
+	sttModel      string
 	llmModel      string
 	visionModel   string
 	visionMode    string
 	fallbackModel string
+	llmThinking   bool
 	ffmpegPath  string
 	basePath    string
+	log         *slog.Logger
 	http            *http.Client
 	// backoff menentukan jeda sebelum percobaan ke-n (n mulai dari 1).
 	// Bisa diganti di tes supaya tidak menunggu.
@@ -69,7 +82,11 @@ func New(cfg config.AI, hc *http.Client) *Client {
 		return nil
 	}
 	if hc == nil {
-		hc = &http.Client{Timeout: defaultTimeout}
+		timeout := defaultTimeout
+		if cfg.RequestTimeout > 0 {
+			timeout = cfg.RequestTimeout
+		}
+		hc = &http.Client{Timeout: timeout}
 	}
 	visionModel := strings.TrimSpace(cfg.VisionModel)
 	if visionModel == "" {
@@ -80,21 +97,53 @@ func New(cfg config.AI, hc *http.Client) *Client {
 	if sttBase == "" {
 		sttBase = base
 	}
-	sttKey := cfg.STTAPIKey
+	sttKey := strings.TrimSpace(cfg.STTAPIKey)
+	var keys []string
+	seenKey := make(map[string]bool)
+	for _, raw := range cfg.APIKeys {
+		if k := strings.TrimSpace(raw); k != "" && !seenKey[k] {
+			seenKey[k] = true
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		if k := strings.TrimSpace(cfg.APIKey); k != "" {
+			seenKey[k] = true
+			keys = []string{k}
+		}
+	}
+	pool := make([]apiKeySlot, len(keys))
+	for i, k := range keys {
+		pool[i].key = k
+	}
+	primaryKey := ""
+	if len(keys) > 0 {
+		primaryKey = keys[0]
+	}
+	sttSharesPool := sttKey == "" && sttBase == base && len(pool) > 0
 	if sttKey == "" && sttBase == base {
-		sttKey = cfg.APIKey
+		sttKey = primaryKey
+	}
+	var secrets []string
+	secrets = append(secrets, keys...)
+	if sttKey != "" && !seenKey[sttKey] {
+		secrets = append(secrets, sttKey)
 	}
 	return &Client{
-		baseURL:     base,
-		apiKey:      cfg.APIKey,
-		sttBaseURL:  sttBase,
-		sttAPIKey:   sttKey,
-		sttBasePath: basePath(sttBase),
-		sttModel:    cfg.STTModel,
+		baseURL:       base,
+		apiKey:        primaryKey,
+		keyPool:       pool,
+		sttBaseURL:    sttBase,
+		sttAPIKey:     sttKey,
+		sttSharesPool: sttSharesPool,
+		secrets:       secrets,
+		sttBasePath:   basePath(sttBase),
+		sttModel:      cfg.STTModel,
 		llmModel:    cfg.LLMModel,
 		visionModel:   visionModel,
 		visionMode:    resolveVisionMode(cfg.VisionMode, visionModel),
 		fallbackModel: resolveFallbackModel(cfg.FallbackModel, base, cfg.LLMModel),
+		llmThinking:   cfg.LLMThinking,
 		ffmpegPath:  "ffmpeg",
 		basePath:    basePath(cfg.BaseURL),
 		http:        hc,
@@ -135,6 +184,13 @@ func (c *Client) SetFFmpegPath(path string) {
 	if p := strings.TrimSpace(path); p != "" {
 		c.ffmpegPath = p
 	}
+}
+
+func (c *Client) SetLogger(l *slog.Logger) {
+	if c == nil {
+		return
+	}
+	c.log = l
 }
 
 func basePath(base string) string {
@@ -252,46 +308,172 @@ func mentionsUnknownModel(msg string) bool {
 // bisa dibaca sekali. Respons sukses dikembalikan utuh; pemanggil yang
 // menutup body.
 func (c *Client) do(ctx context.Context, method, path, contentType string, newBody func() io.Reader) (*http.Response, error) {
-	return c.doTarget(ctx, c.baseURL, c.apiKey, method, path, contentType, newBody)
+	resp, _, err := c.doWithSlot(ctx, method, path, contentType, newBody)
+	return resp, err
+}
+
+func (c *Client) doWithSlot(ctx context.Context, method, path, contentType string, newBody func() io.Reader) (*http.Response, int, error) {
+	return c.doPoolTarget(ctx, c.baseURL, len(c.keyPool) > 0, c.apiKey, method, path, contentType, newBody)
 }
 
 func (c *Client) doSTT(ctx context.Context, method, path, contentType string, newBody func() io.Reader) (*http.Response, error) {
-	return c.doTarget(ctx, c.sttBaseURL, c.sttAPIKey, method, path, contentType, newBody)
+	resp, _, err := c.doSTTWithSlot(ctx, method, path, contentType, newBody)
+	return resp, err
 }
 
-func (c *Client) doTarget(ctx context.Context, baseURL, apiKey, method, path, contentType string, newBody func() io.Reader) (*http.Response, error) {
-	var lastErr error
-	for try := 1; try <= maxTries; try++ {
-		if try > 1 {
-			wait := c.backoff(try - 1)
-			var apiErr *retryAfterError
-			if errors.As(lastErr, &apiErr) && apiErr.after > 0 {
-				wait = apiErr.after
+func (c *Client) doSTTWithSlot(ctx context.Context, method, path, contentType string, newBody func() io.Reader) (*http.Response, int, error) {
+	return c.doPoolTarget(ctx, c.sttBaseURL, c.sttSharesPool, c.sttAPIKey, method, path, contentType, newBody)
+}
+
+func (c *Client) pickKeySlot(tried []bool) (int, string, bool) {
+	n := len(c.keyPool)
+	if n == 0 {
+		return -1, c.apiKey, false
+	}
+	now := time.Now().UnixNano()
+	start := int((c.keyCursor.Add(1) - 1) % uint64(n))
+
+	pickBest := func(allowTried, allowCooling bool) int {
+		best := -1
+		var bestInflight int64
+		var bestCooldown int64
+		for off := range n {
+			i := (start + off) % n
+			if !allowTried && i < len(tried) && tried[i] {
+				continue
 			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(wait):
+			cd := c.keyPool[i].cooldownUntil.Load()
+			if !allowCooling && now < cd {
+				continue
+			}
+			inf := c.keyPool[i].inflight.Load()
+			if best < 0 || (allowCooling && cd < bestCooldown) || ((!allowCooling || cd == bestCooldown) && inf < bestInflight) {
+				best = i
+				bestInflight = inf
+				bestCooldown = cd
+			}
+		}
+		return best
+	}
+
+	if idx := pickBest(false, false); idx >= 0 {
+		c.keyPool[idx].inflight.Add(1)
+		return idx, c.keyPool[idx].key, false
+	}
+	if idx := pickBest(true, false); idx >= 0 {
+		c.keyPool[idx].inflight.Add(1)
+		return idx, c.keyPool[idx].key, false
+	}
+	idx := pickBest(true, true)
+	if idx < 0 {
+		idx = 0
+	}
+	c.keyPool[idx].inflight.Add(1)
+	return idx, c.keyPool[idx].key, now < c.keyPool[idx].cooldownUntil.Load()
+}
+
+func (c *Client) hasFreshKey(tried []bool) bool {
+	now := time.Now().UnixNano()
+	for i := range c.keyPool {
+		if (i >= len(tried) || !tried[i]) && now >= c.keyPool[i].cooldownUntil.Load() {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUntriedSlot(tried []bool) bool {
+	for _, v := range tried {
+		if !v {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) doPoolTarget(ctx context.Context, baseURL string, usePool bool, fixedKey, method, path, contentType string, newBody func() io.Reader) (*http.Response, int, error) {
+	tries := maxTries
+	if usePool && len(c.keyPool) > tries {
+		tries = min(8, len(c.keyPool)+1)
+	}
+	var tried []bool
+	if usePool {
+		tried = make([]bool, len(c.keyPool))
+	}
+
+	var lastErr error
+	lastSlot := -1
+	for try := 1; try <= tries; try++ {
+		slotIdx := -1
+		key := fixedKey
+		if usePool {
+			slotIdx, key, _ = c.pickKeySlot(tried)
+		}
+		lastSlot = slotIdx
+		resp, err := c.sendTarget(ctx, baseURL, key, method, path, contentType, newBody())
+		if slotIdx >= 0 {
+			c.keyPool[slotIdx].inflight.Add(-1)
+		}
+		if err == nil {
+			return resp, slotIdx, nil
+		}
+		if ctx.Err() != nil {
+			return nil, slotIdx, ctx.Err()
+		}
+		lastErr = err
+		if slotIdx >= 0 {
+			tried[slotIdx] = true
+			var apiErr *APIError
+			if errors.As(err, &apiErr) {
+				switch apiErr.Status {
+				case http.StatusTooManyRequests:
+					cd := c.backoff(try)
+					var ra *retryAfterError
+					if errors.As(err, &ra) && ra.after > 0 {
+						cd = ra.after
+					}
+					c.keyPool[slotIdx].cooldownUntil.Store(time.Now().Add(cd).UnixNano())
+				case http.StatusUnauthorized, http.StatusForbidden:
+					if len(c.keyPool) > 1 {
+						c.keyPool[slotIdx].cooldownUntil.Store(time.Now().Add(5 * time.Minute).UnixNano())
+					}
+				}
 			}
 		}
 
-		resp, err := c.sendTarget(ctx, baseURL, apiKey, method, path, contentType, newBody())
-		if err == nil {
-			return resp, nil
+		failoverKey := false
+		if usePool && len(c.keyPool) > 1 && hasUntriedSlot(tried) {
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && (apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden) {
+				failoverKey = true
+			}
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		lastErr = err
-		if IsTimeout(err) || !IsTemporary(err) {
+		if IsTimeout(err) || (!failoverKey && !IsTemporary(err)) {
 			break
+		}
+		if try == tries {
+			break
+		}
+
+		if usePool && len(c.keyPool) > 1 && c.hasFreshKey(tried) {
+			continue
+		}
+		wait := c.backoff(try)
+		var ra *retryAfterError
+		if errors.As(lastErr, &ra) && ra.after > 0 {
+			wait = ra.after
+		}
+		select {
+		case <-ctx.Done():
+			return nil, lastSlot, ctx.Err()
+		case <-time.After(wait):
 		}
 	}
 	var ra *retryAfterError
 	if errors.As(lastErr, &ra) {
-		return nil, ra.APIError
+		return nil, lastSlot, ra.APIError
 	}
-	return nil, lastErr
+	return nil, lastSlot, lastErr
 }
 
 // retryAfterError membawa jeda Retry-After dari server bersama APIError-nya.
@@ -372,14 +554,24 @@ func shorten(s string) string {
 }
 
 // redact memastikan API key tidak ikut tampil walau server memantulkannya.
-func (c *Client) redact(s string) string {
-	return Redact(s, c.apiKey, c.sttAPIKey)
+func (c *Client) allSecrets() []string {
+	if len(c.secrets) > 0 {
+		return c.secrets
+	}
+	var out []string
+	if c.apiKey != "" {
+		out = append(out, c.apiKey)
+	}
+	if c.sttAPIKey != "" && c.sttAPIKey != c.apiKey {
+		out = append(out, c.sttAPIKey)
+	}
+	return out
 }
 
-// Redact mengganti setiap kemunculan utuh tiap rahasia di s dengan "***".
-// Rahasia kosong dilewati, jadi Redact(s) tanpa rahasia mengembalikan s apa
-// adanya. Paket lain (misalnya agen) memakainya sebagai lapis redaksi kedua
-// sebelum teks galat ditulis ke log, event, atau pesan alat.
+func (c *Client) redact(s string) string {
+	return Redact(s, c.allSecrets()...)
+}
+
 func Redact(s string, secrets ...string) string {
 	for _, secret := range secrets {
 		if secret == "" {
@@ -390,19 +582,15 @@ func Redact(s string, secrets ...string) string {
 	return s
 }
 
-// minKeyTail adalah panjang terpendek awalan API key di ujung teks yang
-// ikut disamarkan oleh redactBody.
 const minKeyTail = 4
 
-// redactBody menyamarkan API key di teks dari server. Selain kemunculan
-// yang utuh, awalan key di ujung teks juga disamarkan: body error dibaca
-// paling banyak maxErrBody byte, jadi key bisa terpotong di tengah.
 func (c *Client) redactBody(s string) string {
-	if c.apiKey == "" && c.sttAPIKey == "" {
+	secs := c.allSecrets()
+	if len(secs) == 0 {
 		return s
 	}
 	s = strings.TrimRightFunc(c.redact(s), unicode.IsSpace)
-	for _, key := range []string{c.apiKey, c.sttAPIKey} {
+	for _, key := range secs {
 		if key == "" {
 			continue
 		}
@@ -416,12 +604,17 @@ func (c *Client) redactBody(s string) string {
 }
 
 func (c *Client) redactErr(err error) error {
-	msg := err.Error()
-	if (c.apiKey == "" || !strings.Contains(msg, c.apiKey)) &&
-		(c.sttAPIKey == "" || !strings.Contains(msg, c.sttAPIKey)) {
+	secs := c.allSecrets()
+	if len(secs) == 0 {
 		return err
 	}
-	return redactedError{msg: c.redact(msg), err: err}
+	msg := err.Error()
+	for _, sec := range secs {
+		if sec != "" && strings.Contains(msg, sec) {
+			return redactedError{msg: c.redact(msg), err: err}
+		}
+	}
+	return err
 }
 
 // netError menyiapkan error jaringan dari http.Client untuk dikembalikan:

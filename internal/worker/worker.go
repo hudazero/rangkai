@@ -44,23 +44,15 @@ const (
 	maxVisualErrRunes = 300
 )
 
-// Options mengatur Worker.
 type Options struct {
-	// Workers adalah jumlah goroutine (minimal 1).
-	Workers int
-	// MinFreeBytes: bila sisa disk di folder data kurang dari ini, antrian
-	// dijeda sampai ada ruang lagi. 0 mematikan pengecekan.
-	MinFreeBytes uint64
-	// Dedup menandai klip yang rekamannya sama setelah klip selesai diproses.
-	// nil mematikan pengecekan.
-	Dedup *dedup.Checker
-	// STT membuat transkrip klip untuk subtitle. nil mematikan transkrip.
-	// Jangan isi dengan *ai.Client nil: interface berisi pointer nil
-	// dianggap aktif.
-	STT Transcriber
-	// Scorer menilai kecocokan sambungan klip. Biarkan nil bila LLM atau
-	// STT tidak aktif. Jangan isi dengan *ai.Client nil.
-	Scorer PairScorer
+	Workers       int
+	STTWorkers    int
+	VisionWorkers int
+	ManualAIStart bool
+	MinFreeBytes  uint64
+	Dedup         *dedup.Checker
+	STT           Transcriber
+	Scorer        PairScorer
 }
 
 type clipDescriber interface {
@@ -132,8 +124,9 @@ type Worker struct {
 	scoreJobs    []score.Job
 	scoreScanAt  time.Time
 	tempFails    map[string]pairFail
-	scoreAnswers uint64
-	scoreLastOK  bool
+	scoreAnswers atomic.Uint64
+	scoreLastOK  atomic.Bool
+	composeBusy  atomic.Int32
 
 	// renderMu memastikan hanya satu output dirender pada satu waktu,
 	// walaupun Workers lebih dari satu: output diambil satu per satu sesuai
@@ -171,7 +164,7 @@ func New(st *store.Store, tools media.Tools, layout storage.Layout, log *slog.Lo
 		log:         log,
 		opts:        o,
 		wake:        make(chan struct{}, o.Workers),
-		sttWake:     make(chan struct{}, 1),
+		sttWake:     make(chan struct{}, max(1, o.STTWorkers)),
 		scoreWake:   make(chan struct{}, 1),
 		tempFails:   map[string]pairFail{},
 		visionSkip:  map[int64]int64{},
@@ -223,23 +216,31 @@ func (w *Worker) Wake() {
 }
 
 func (w *Worker) wakeSTT() {
-	select {
-	case w.sttWake <- struct{}{}:
-	default:
+	n := max(1, w.opts.STTWorkers)
+	for range n {
+		select {
+		case w.sttWake <- struct{}{}:
+		default:
+			return
+		}
 	}
 }
 
-// Run menjalankan semua goroutine worker sampai ctx dibatalkan. Transkrip
-// dan penilaian AI masing-masing dikerjakan satu goroutine tersendiri:
-// pekerjaannya kebanyakan menunggu server AI, jadi tidak perlu memakai
-// jatah worker render.
+func (w *Worker) SetComposeBusy(delta int) {
+	if w.composeBusy.Add(int32(delta)) <= 0 {
+		w.wakeScore()
+	}
+}
+
 func (w *Worker) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for range w.opts.Workers {
 		wg.Go(func() { poll(ctx, w.wake, w.next) })
 	}
 	if w.opts.STT != nil {
-		wg.Go(func() { poll(ctx, w.sttWake, w.nextTranscript) })
+		for range max(1, w.opts.STTWorkers) {
+			wg.Go(func() { poll(ctx, w.sttWake, w.nextTranscript) })
+		}
 	}
 	if w.opts.Scorer != nil {
 		wg.Go(func() { poll(ctx, w.scoreWake, w.nextScore) })
@@ -397,7 +398,7 @@ func (w *Worker) processClip(ctx context.Context, c store.Clip) {
 		}
 		return
 	}
-	if w.opts.STT != nil && info.HasAudio {
+	if info.QueueTranscript && info.HasAudio {
 		w.wakeSTT()
 	}
 	log.Info("klip siap", "durasi", fmt.Sprintf("%.1fs", info.DurationSec),
@@ -452,19 +453,21 @@ func (w *Worker) normalizeClip(ctx context.Context, c store.Clip) (store.ClipMed
 		return store.ClipMedia{}, err
 	}
 
+	queueTx := w.opts.STT != nil
+	if w.opts.ManualAIStart {
+		queueTx = queueTx && (project.DraftAIAt != nil || project.ArrangedAt != nil)
+	}
 	info := store.ClipMedia{
-		DurationSec:  plan.OutputDuration(p.Duration, project.FPS),
-		SrcWidth:     p.Width,
-		SrcHeight:    p.Height,
-		SrcFPS:       p.FPS,
-		HasAudio:     p.HasAudio(),
-		TrimStartSec: plan.Start,
-		TrimEndSec:   plan.TrimEnd(p.Duration),
-		LoudnessLUFS: plan.LoudnessLUFS,
-		NormVersion:  media.NormVersion,
-		// Diantrikan dalam UPDATE yang sama dengan status siap, supaya output
-		// bersubtitle tidak sempat dirender sebelum transkripnya ada.
-		QueueTranscript: w.opts.STT != nil,
+		DurationSec:     plan.OutputDuration(p.Duration, project.FPS),
+		SrcWidth:        p.Width,
+		SrcHeight:       p.Height,
+		SrcFPS:          p.FPS,
+		HasAudio:        p.HasAudio(),
+		TrimStartSec:    plan.Start,
+		TrimEndSec:      plan.TrimEnd(p.Duration),
+		LoudnessLUFS:    plan.LoudnessLUFS,
+		NormVersion:     media.NormVersion,
+		QueueTranscript: queueTx,
 		SrcDuration:     p.Duration,
 	}
 	// c adalah baris saat klaim, jadi berisi nilai lama sebelum diproses.

@@ -2,8 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -71,10 +69,9 @@ func (s *server) handleUploadClips(w http.ResponseWriter, r *http.Request) {
 	clips := []store.Clip{}
 	skipped := []skippedFile{}
 	defer func() {
-		// Klip yang sudah selesai diupload tetap disimpan walau file berikutnya gagal.
 		if len(clips) > 0 {
-			if s.LLMEnabled && s.ScoreVersion != "" {
-				_ = s.Store.SetDraftAI(context.WithoutCancel(ctx), id)
+			if !s.isAIPipelineRunning(id) {
+				_ = s.Store.ClearDraftAI(context.WithoutCancel(ctx), id)
 			}
 			s.Worker.Wake()
 		}
@@ -96,15 +93,6 @@ func (s *server) handleUploadClips(w http.ResponseWriter, r *http.Request) {
 
 		c, err := s.saveUpload(r, id, seg, part)
 		part.Close()
-		var dup *store.DuplicateError
-		if errors.As(err, &dup) {
-			skipped = append(skipped, skippedFile{
-				Name:        cleanFilename(part.FileName()),
-				Reason:      duplicateReason(cleanFilename(part.FileName()), dup.Existing),
-				DuplicateOf: dup.Existing.ID,
-			})
-			continue
-		}
 		if err != nil {
 			s.writeUploadError(w, err)
 			return
@@ -112,24 +100,11 @@ func (s *server) handleUploadClips(w http.ResponseWriter, r *http.Request) {
 		clips = append(clips, c)
 	}
 
-	switch {
-	case len(clips) > 0:
+	if len(clips) > 0 {
 		s.writeJSON(w, http.StatusCreated, map[string]any{"clips": clips, "skipped": skipped})
-	case len(skipped) == 1:
-		s.writeJSON(w, http.StatusConflict, map[string]any{"error": skipped[0].Reason, "skipped": skipped})
-	case len(skipped) > 1:
-		s.writeJSON(w, http.StatusConflict, map[string]any{
-			"error":   fmt.Sprintf("Semua file (%d) sama persis dengan klip yang sudah ada di proyek ini.", len(skipped)),
-			"skipped": skipped,
-		})
-	default:
-		s.writeError(w, http.StatusBadRequest, "Tidak ada file di field files.")
+		return
 	}
-}
-
-func duplicateReason(name string, existing store.Clip) string {
-	return fmt.Sprintf("File %q sama persis dengan klip %s (%s). Kalau memang ingin mengupload ulang, hapus %s dulu.",
-		name, existing.Label, existing.OriginalName, existing.Label)
+	s.writeError(w, http.StatusBadRequest, "Tidak ada file di field files.")
 }
 
 // checkDiskForUpload menolak upload yang akan membuat sisa disk di bawah
@@ -200,8 +175,7 @@ func (s *server) saveUpload(r *http.Request, projectID int64, seg store.Segment,
 	if err != nil {
 		return fail(fmt.Errorf("membuat file upload: %w", err))
 	}
-	hash := sha256.New()
-	size, err := io.Copy(io.MultiWriter(f, hash), part)
+	size, err := io.Copy(f, part)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -217,7 +191,7 @@ func (s *server) saveUpload(r *http.Request, projectID int64, seg store.Segment,
 		}
 	}
 
-	c, err = s.Store.MarkClipUploaded(ctx, clipID, size, hex.EncodeToString(hash.Sum(nil)))
+	c, err = s.Store.MarkClipUploaded(ctx, clipID, size, "")
 	if err != nil {
 		if _, perr := s.Store.GetProject(context.WithoutCancel(ctx), projectID); errors.Is(perr, store.ErrNotFound) {
 			return fail(store.ErrNotFound)

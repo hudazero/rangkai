@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -332,4 +333,84 @@ func TestIsConfigError(t *testing.T) {
 			t.Errorf("IsConfigError(%v) = %v, ingin %v", tc.err, got, tc.want)
 		}
 	}
+}
+
+func TestMultiAPIKeyLoadBalanceAndFailover(t *testing.T) {
+	t.Run("distribusi round robin ke semua key", func(t *testing.T) {
+		var mu sync.Mutex
+		authSeen := map[string]int{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			authSeen[r.Header.Get("Authorization")]++
+			mu.Unlock()
+			io.WriteString(w, `{"choices":[{"message":{"content":"{\"masalah\":[]}"}}]}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		keys := []string{"nvapi-key-alpha", "nvapi-key-beta", "nvapi-key-gamma"}
+		c := New(config.AI{
+			BaseURL:  srv.URL + "/v1",
+			APIKeys:  keys,
+			LLMModel: "qwen/qwen4-35b-a3b",
+		}, srv.Client())
+		c.backoff = func(int) time.Duration { return time.Millisecond }
+
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if _, err := c.chatJSON(context.Background(), []chatMessage{{Role: "user", Content: "uji"}}); err != nil {
+					t.Errorf("chatJSON err = %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+
+		mu.Lock()
+		defer mu.Unlock()
+		for _, k := range keys {
+			if authSeen["Bearer "+k] == 0 {
+				t.Errorf("key %s tidak terpakai: %v", k, authSeen)
+			}
+		}
+	})
+
+	t.Run("failover instan saat key pertama kena 429 dan redaksi semua key", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.Header.Get("Authorization") == "Bearer nvapi-key-alpha" {
+				w.WriteHeader(http.StatusTooManyRequests)
+				io.WriteString(w, `{"error":{"message":"rate limit nvapi-key-alpha"}}`)
+				return
+			}
+			io.WriteString(w, `{"choices":[{"message":{"content":"{\"masalah\":[]}"}}]}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		keys := []string{"nvapi-key-alpha", "nvapi-key-beta", "nvapi-key-gamma"}
+		c := New(config.AI{
+			BaseURL:  srv.URL + "/v1",
+			APIKeys:  keys,
+			LLMModel: "qwen/qwen4-35b-a3b",
+		}, srv.Client())
+		c.backoff = func(int) time.Duration { return 5 * time.Second }
+
+		start := time.Now()
+		got, err := c.chatJSON(context.Background(), []chatMessage{{Role: "user", Content: "uji"}})
+		if err != nil || got != `{"masalah":[]}` {
+			t.Fatalf("got=%q err=%v", got, err)
+		}
+		if d := time.Since(start); d > 500*time.Millisecond {
+			t.Fatalf("failover terlalu lama (%v), seharusnya tanpa sleep saat masih ada key sehat", d)
+		}
+
+		msg := c.redactBody("err nvapi-key-alpha nvapi-key-beta nvapi-key-gamma")
+		for _, k := range keys {
+			if strings.Contains(msg, k) {
+				t.Fatalf("key %s bocor di redactBody: %q", k, msg)
+			}
+		}
+	})
 }

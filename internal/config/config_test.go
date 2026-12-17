@@ -5,8 +5,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // unsetForTest menghapus variabel selama tes dan mengembalikannya sesudahnya.
@@ -88,13 +90,20 @@ func TestLoadDotEnvErrorsHideValues(t *testing.T) {
 }
 
 func TestLoadAI(t *testing.T) {
-	keys := []string{"RANGKAI_AI_BASE_URL", "RANGKAI_AI_API_KEY", "RANGKAI_LLM_MODEL", "RANGKAI_VISION_MODEL", "RANGKAI_VISION_MODE", "RANGKAI_FALLBACK_MODEL", "RANGKAI_STT_MODEL", "RANGKAI_STT_BASE_URL", "RANGKAI_STT_API_KEY"}
+	keys := []string{
+		"RANGKAI_AI_BASE_URL", "RANGKAI_AI_API_KEY", "RANGKAI_AI_API_COUNT",
+		"RANGKAI_AI_API_KEY_1", "RANGKAI_AI_API_KEY_2", "RANGKAI_AI_API_KEY_3",
+		"RANGKAI_AI_API_1", "RANGKAI_AI_API_2", "RANGKAI_AI_API_3",
+		"RANGKAI_AI_STT_CONCURRENCY", "RANGKAI_AI_VISION_CONCURRENCY", "RANGKAI_AI_LLM_CONCURRENCY",
+		"RANGKAI_LLM_MODEL", "RANGKAI_VISION_MODEL", "RANGKAI_VISION_MODE", "RANGKAI_FALLBACK_MODEL",
+		"RANGKAI_LLM_THINKING", "RANGKAI_AI_TIMEOUT_SEC", "RANGKAI_STT_MODEL", "RANGKAI_STT_BASE_URL", "RANGKAI_STT_API_KEY",
+	}
 
 	t.Run("mati tanpa base url", func(t *testing.T) {
 		unsetForTest(t, keys...)
 		t.Setenv("RANGKAI_LLM_MODEL", "cx/gpt-6-luna")
 		ai, err := loadAI()
-		if err != nil || ai.Enabled() || ai != (AI{}) {
+		if err != nil || ai.Enabled() || !reflect.DeepEqual(ai, AI{}) {
 			t.Fatalf("ai=%+v err=%v, mau kosong dan mati", ai, err)
 		}
 	})
@@ -278,6 +287,78 @@ func TestLoadAI(t *testing.T) {
 		slog.New(slog.NewTextHandler(&log, nil)).Info("AI aktif", "ai", ai)
 		if !strings.Contains(log.String(), "ai.fallback=qwen/qwen4-35b-a3b") {
 			t.Fatalf("log tidak memuat fallback: %s", log.String())
+		}
+	})
+
+	t.Run("llm thinking", func(t *testing.T) {
+		unsetForTest(t, keys...)
+		t.Setenv("RANGKAI_AI_BASE_URL", "https://integrate.api.nvidia.com/v1")
+		t.Setenv("RANGKAI_LLM_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")
+		aiOff, err := loadAI()
+		if err != nil || aiOff.LLMThinking {
+			t.Fatalf("unset: LLMThinking=%v err=%v", aiOff.LLMThinking, err)
+		}
+		t.Setenv("RANGKAI_LLM_THINKING", "on")
+		aiOn, err := loadAI()
+		if err != nil || !aiOn.LLMThinking {
+			t.Fatalf("on: LLMThinking=%v err=%v", aiOn.LLMThinking, err)
+		}
+		var log strings.Builder
+		slog.New(slog.NewTextHandler(&log, nil)).Info("AI aktif", "ai", aiOn)
+		if !strings.Contains(log.String(), "ai.llm_thinking=true") {
+			t.Fatalf("log tidak memuat llm_thinking: %s", log.String())
+		}
+	})
+
+	t.Run("request timeout", func(t *testing.T) {
+		unsetForTest(t, keys...)
+		t.Setenv("RANGKAI_AI_BASE_URL", "https://integrate.api.nvidia.com/v1")
+		t.Setenv("RANGKAI_LLM_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")
+		t.Setenv("RANGKAI_AI_TIMEOUT_SEC", "900")
+		aiCfg, err := loadAI()
+		if err != nil || aiCfg.RequestTimeout != 900*time.Second {
+			t.Fatalf("timeout = %v, err = %v; ingin 900s", aiCfg.RequestTimeout, err)
+		}
+		var log strings.Builder
+		slog.New(slog.NewTextHandler(&log, nil)).Info("AI aktif", "ai", aiCfg)
+		if !strings.Contains(log.String(), "ai.timeout_detik=900") {
+			t.Fatalf("log tidak memuat timeout_detik: %s", log.String())
+		}
+		t.Setenv("RANGKAI_AI_TIMEOUT_SEC", "5")
+		if _, err := loadAI(); err == nil {
+			t.Fatal("seharusnya error untuk RANGKAI_AI_TIMEOUT_SEC < 30")
+		}
+	})
+
+	t.Run("multi api key dan concurrency otomatis", func(t *testing.T) {
+		unsetForTest(t, keys...)
+		t.Setenv("RANGKAI_AI_BASE_URL", "https://integrate.api.nvidia.com/v1")
+		t.Setenv("RANGKAI_LLM_MODEL", "qwen/qwen4-35b-a3b")
+		t.Setenv("RANGKAI_AI_API_COUNT", "3")
+		t.Setenv("RANGKAI_AI_API_KEY_1", "nvapi-kunci-rahasia-satu")
+		t.Setenv("RANGKAI_AI_API_2", "nvapi-kunci-rahasia-dua")
+		t.Setenv("RANGKAI_AI_API_KEY_3", "nvapi-kunci-rahasia-tiga")
+
+		aiCfg, err := loadAI()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(aiCfg.APIKeys) != 3 || aiCfg.APIKey != "nvapi-kunci-rahasia-satu" {
+			t.Fatalf("APIKeys = %v, APIKey = %q", aiCfg.APIKeys, aiCfg.APIKey)
+		}
+		if aiCfg.STTConcurrency != 6 || aiCfg.VisionConcurrency != 6 || aiCfg.LLMConcurrency != 9 {
+			t.Fatalf("concurrency = (%d,%d,%d), ingin (6,6,9)", aiCfg.STTConcurrency, aiCfg.VisionConcurrency, aiCfg.LLMConcurrency)
+		}
+		var log strings.Builder
+		slog.New(slog.NewTextHandler(&log, nil)).Info("AI aktif", "ai", aiCfg)
+		s := log.String()
+		if strings.Contains(s, "rahasia") || !strings.Contains(s, "ai.jumlah_api_key=3") {
+			t.Fatalf("log harus meredaksi semua key dan mencatat jumlah_api_key=3: %s", s)
+		}
+
+		t.Setenv("RANGKAI_AI_API_KEY_3", "")
+		if _, err := loadAI(); err == nil {
+			t.Fatal("seharusnya error bila RANGKAI_AI_API_COUNT=3 tetapi key ke-3 kosong")
 		}
 	})
 }

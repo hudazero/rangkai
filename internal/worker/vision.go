@@ -66,6 +66,12 @@ func (w *Worker) RetryVision(ids ...int64) {
 	w.Wake()
 }
 
+func (w *Worker) canRunVision() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.describer != nil && !w.visionOff && !time.Now().Before(w.visionRetry)
+}
+
 func (w *Worker) visionReady() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -103,8 +109,8 @@ func (w *Worker) skipVision(job visionJob, rejected bool) {
 
 func (w *Worker) visionFailed(job visionJob, err error) {
 	config := ai.IsConfigError(err) || apiStatus(err) == http.StatusTooManyRequests
-	healthy := w.scoreLastOK
-	w.scoreLastOK = false
+	healthy := w.scoreLastOK.Swap(false)
+	ans := w.scoreAnswers.Load()
 	wait := scorePauseFor
 	w.mu.Lock()
 	if config {
@@ -115,11 +121,11 @@ func (w *Worker) visionFailed(job visionJob, err error) {
 	}
 	f, seen := w.visionFails[job.id]
 	if seen && f.revision == job.revision {
-		healthy = w.scoreAnswers != f.answers
+		healthy = ans != f.answers
 	} else {
 		f = visionFail{revision: job.revision}
 	}
-	f.answers = w.scoreAnswers
+	f.answers = ans
 	if isPairTempError(err) && (healthy || isSlowAnswer(err)) {
 		f.n++
 	}
@@ -190,8 +196,8 @@ func (w *Worker) describeOne(ctx context.Context, job visionJob) {
 			if ctx.Err() != nil {
 				return
 			}
-			if errors.Is(err, ai.ErrNoVideo) || apiStatus(err) == http.StatusRequestEntityTooLarge {
-				log.Info("model menolak video klip, memakai cuplikan gambar")
+			if errors.Is(err, ai.ErrNoVideo) || errors.Is(err, ai.ErrBadAnswer) || apiStatus(err) == http.StatusRequestEntityTooLarge {
+				log.Info("model gagal membaca video klip, memakai cuplikan gambar")
 			} else {
 				usedVideo = true
 			}
@@ -218,8 +224,8 @@ func (w *Worker) describeOne(ctx context.Context, job visionJob) {
 		w.visionFailed(job, err)
 		return
 	}
-	w.scoreAnswers++
-	w.scoreLastOK = true
+	w.scoreAnswers.Add(1)
+	w.scoreLastOK.Store(true)
 	w.mu.Lock()
 	delete(w.visionFails, job.id)
 	w.visionRejects = 0

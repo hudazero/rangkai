@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // MaxAudioBytes adalah batas ukuran file audio yang dikirim untuk transkrip
@@ -268,14 +269,17 @@ func (c *Client) transcribeOmni(ctx context.Context, audio []byte, opts Transcri
 		return Transcript{}, fmt.Errorf("menyiapkan permintaan audio: %w", err)
 	}
 
-	resp, err := c.doSTT(ctx, http.MethodPost, "/chat/completions", "application/json",
+	start := time.Now()
+	resp, slotIdx, err := c.doSTTWithSlot(ctx, http.MethodPost, "/chat/completions", "application/json",
 		func() io.Reader { return bytes.NewReader(body) })
 	if err != nil {
+		c.logCallKind(c.sttModel, "stt", false, slotIdx, time.Since(start), chatUsage{}, err)
 		return Transcript{}, err
 	}
 	defer resp.Body.Close()
 
-	text, err := c.parseChatHTTPResponse(ctx, resp.Body)
+	text, usage, err := c.parseChatHTTPResponseUsage(ctx, resp.Body)
+	c.logCallKind(c.sttModel, "stt", false, slotIdx, time.Since(start), usage, err)
 	if err != nil {
 		return Transcript{}, err
 	}

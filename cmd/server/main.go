@@ -15,7 +15,6 @@ import (
 	"rangkai/internal/ai"
 	"rangkai/internal/api"
 	"rangkai/internal/config"
-	"rangkai/internal/dedup"
 	"rangkai/internal/media"
 	"rangkai/internal/score"
 	"rangkai/internal/storage"
@@ -111,6 +110,7 @@ func run(log *slog.Logger) error {
 	aiClient := ai.New(cfg.AI, nil)
 	if aiClient != nil {
 		aiClient.SetFFmpegPath(tools.FFmpeg)
+		aiClient.SetLogger(log)
 	}
 	if err := st.RecoverTranscripts(ctx, aiClient.STTEnabled()); err != nil {
 		return err
@@ -124,7 +124,7 @@ func run(log *slog.Logger) error {
 	var stt worker.Transcriber // tetap nil bila STT tidak aktif, bukan *ai.Client nil
 	if aiClient.STTEnabled() {
 		stt = aiClient
-		n, err := st.QueueTranscripts(ctx)
+		n, err := st.QueueStartedTranscripts(ctx)
 		if err != nil {
 			return err
 		}
@@ -162,13 +162,20 @@ func run(log *slog.Logger) error {
 		}
 	}
 
-	checker := dedup.New(st, log)
+	if existingProjects, err := st.ListProjects(ctx); err == nil {
+		for _, p := range existingProjects {
+			_ = st.SetDuplicates(ctx, p.ID, nil)
+		}
+	}
+
 	w := worker.New(st, tools, layout, log, worker.Options{
-		Workers:      cfg.Workers,
-		MinFreeBytes: cfg.MinFreeBytes,
-		Dedup:        checker,
-		STT:          stt,
-		Scorer:       scorer,
+		Workers:       cfg.Workers,
+		STTWorkers:    cfg.AI.STTConcurrency,
+		VisionWorkers: cfg.AI.VisionConcurrency,
+		ManualAIStart: true,
+		MinFreeBytes:  cfg.MinFreeBytes,
+		STT:           stt,
+		Scorer:        scorer,
 	})
 	workerDone := make(chan struct{})
 	go func() {
@@ -199,7 +206,6 @@ func run(log *slog.Logger) error {
 			Layout:       layout,
 			Queue:        w,
 			Renderer:     rs,
-			Looks:        checker,
 			DraftRanker:  draftRanker,
 			Tools:        tools,
 			ScoreVersion: scoreVersion,
@@ -219,7 +225,6 @@ func run(log *slog.Logger) error {
 			Tools:          tools,
 			Layout:         layout,
 			Worker:         w,
-			Dedup:          checker,
 			Log:            log,
 			MaxUploadBytes: cfg.MaxUploadBytes,
 			MinFreeBytes:   cfg.MinFreeBytes,
@@ -228,6 +233,8 @@ func run(log *slog.Logger) error {
 			ScoreVersion:   scoreVersion,
 			RankVersion:    rankVersion,
 			DraftRanker:    draftRanker,
+			LLMConcurrency: cfg.AI.LLMConcurrency,
+			ComposeTimeout: cfg.ComposeTimeout,
 			Static:         web.Static(),
 			AllowedHosts:   cfg.AllowedHosts,
 			Agent:          runner,

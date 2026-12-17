@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -1840,5 +1841,74 @@ func TestVisionLimitPause(t *testing.T) {
 		if scoring := time.Unix(0, e.w.scorePause.Load()); e.w.visionRetry.After(scoring) != later {
 			t.Errorf("batas ke-%d: analisis visual dicoba lagi %v, penilaian %v", i+1, e.w.visionRetry, scoring)
 		}
+	}
+}
+
+type fallbackVideoDescriber struct {
+	mu         sync.Mutex
+	videoCalls int
+	sheetCalls int
+}
+
+func (f *fallbackVideoDescriber) NativeVideoEnabled() bool {
+	return true
+}
+
+func (f *fallbackVideoDescriber) DescribeClipVideo(context.Context, []byte, float64, []float64) (ai.Visual, error) {
+	f.mu.Lock()
+	f.videoCalls++
+	f.mu.Unlock()
+	return ai.Visual{}, ai.ErrBadAnswer
+}
+
+func (f *fallbackVideoDescriber) DescribeClip(context.Context, []byte, []float64) (ai.Visual, error) {
+	f.mu.Lock()
+	f.sheetCalls++
+	f.mu.Unlock()
+	return ai.Visual{Start: "Awal jelas", Action: "Aksi produk", End: "Akhir jelas"}, nil
+}
+
+func TestDescribeOneFallbackFromBadVideoAnswer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("butuh ffmpeg; dilewati dengan -short")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	tools, err := media.FindTools(ctx, "ffmpeg", "ffprobe")
+	if err != nil {
+		t.Skipf("ffmpeg tidak tersedia: %v", err)
+	}
+	e := newScoreEnv(t)
+	fd := &fallbackVideoDescriber{}
+	e.w.tools = tools
+	e.w.describer = fd
+	p := e.project(t, "Fallback Video Visual")
+	if err := e.layout.EnsureProjectDirs(p.ID); err != nil {
+		t.Fatal(err)
+	}
+	c := e.readyClip(t, p.ID, store.SegmentHook, "", false)
+	clipPath := e.layout.Clip(p.ID, c.ID)
+	args := []string{
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=360x640:rate=30:duration=3",
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", clipPath,
+	}
+	if out, err := exec.CommandContext(ctx, tools.FFmpeg, args...).CombinedOutput(); err != nil {
+		t.Fatalf("membuat klip uji: %v\n%s", err, out)
+	}
+
+	e.w.describeOne(ctx, visionJob{projectID: p.ID, id: c.ID, revision: c.MediaRevision, duration: 3, fps: 30})
+	fd.mu.Lock()
+	vCalls, sCalls := fd.videoCalls, fd.sheetCalls
+	fd.mu.Unlock()
+	if vCalls != 1 || sCalls != 1 {
+		t.Fatalf("panggilan video=%d sheet=%d, ingin 1 dan 1", vCalls, sCalls)
+	}
+	saved, err := e.st.GetClip(ctx, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(saved.VisionJSON, "Awal jelas") || !strings.Contains(saved.VisionJSON, "Akhir jelas") {
+		t.Fatalf("vision_json belum tersimpan dari fallback sheet: %s", saved.VisionJSON)
 	}
 }

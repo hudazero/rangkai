@@ -68,7 +68,6 @@ type createProjectRequest struct {
 	Height      int    `json:"height"`
 	FPS         int    `json:"fps"`
 	TrimSilence *bool  `json:"trim_silence"`
-	BriefID     *int64 `json:"brief_id"`
 }
 
 func (req createProjectRequest) validate() string {
@@ -100,23 +99,9 @@ func (s *server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.BriefID != nil {
-		if *req.BriefID < 1 {
-			s.writeError(w, http.StatusBadRequest, "Brief naskah tidak ditemukan.")
-			return
-		}
-		if _, err := s.Store.GetScriptBrief(r.Context(), *req.BriefID); errors.Is(err, store.ErrNotFound) {
-			s.writeError(w, http.StatusBadRequest, "Brief naskah tidak ditemukan.")
-			return
-		} else if err != nil {
-			s.writeStoreError(w, err, "")
-			return
-		}
-	}
-
 	trim := req.TrimSilence == nil || *req.TrimSilence
 	p, err := s.Store.CreateProject(r.Context(), store.NewProject{
-		Name: req.Name, Width: req.Width, Height: req.Height, FPS: req.FPS, TrimSilence: trim, BriefID: req.BriefID,
+		Name: req.Name, Width: req.Width, Height: req.Height, FPS: req.FPS, TrimSilence: trim,
 	})
 	if err != nil {
 		s.writeStoreError(w, err, "")
@@ -173,8 +158,9 @@ func (s *server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 	queuedCount, queuedNext := store.QueueStatus(outputs)
 	var reviews map[int64]score.Review
 	var vision *visionProgress
-	if s.ScoreVersion != "" && (arranged || project.DraftAIAt != nil || len(clips) > 0) {
-		reviews, vision = s.clipReviews(clips)
+	aiActive := arranged || project.DraftAIAt != nil || s.isAIPipelineRunning(id)
+	if s.ScoreVersion != "" && (aiActive || len(clips) > 0) {
+		reviews, vision = s.clipReviews(clips, aiActive)
 	}
 	if sum != nil {
 		reviews = sum.Reviews
@@ -202,17 +188,10 @@ func (s *server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 			readyClips = append(readyClips, c)
 		}
 	}
-	var scriptBrief *store.ScriptBrief
-	if project.BriefID != nil {
-		if b, berr := s.Store.GetScriptBrief(ctx, *project.BriefID); berr == nil {
-			scriptBrief = &b
-		}
-	}
 	_, matrixComposing := s.matrixComposing.Load(id)
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"project":          project,
 		"watermark_key":    project.WatermarkKey(),
-		"script_brief":     scriptBrief,
 		"clips":            clips,
 		"clip_timelines":   s.buildClipTimelines(clips),
 		"captions":         captions,
@@ -222,6 +201,7 @@ func (s *server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 		"clip_sig":         matrixClipSig(readyClips),
 		"matrix_brief":     matrixBrief,
 		"matrix_composing": matrixComposing,
+		"ai_pipeline":      s.aiPipelineStatus(id, project, clips, drafts),
 		"outputs":          res,
 		"queue_paused":     s.Worker.Paused(),
 		"stt_enabled":      s.STTEnabled,
@@ -249,7 +229,7 @@ type visionProgress struct {
 	Waiting []int64 `json:"waiting"`
 }
 
-func (s *server) clipReviews(clips []store.Clip) (map[int64]score.Review, *visionProgress) {
+func (s *server) clipReviews(clips []store.Clip, aiActive bool) (map[int64]score.Review, *visionProgress) {
 	reviews := map[int64]score.Review{}
 	p := visionProgress{Off: s.Worker.VisionOff(), Waiting: []int64{}}
 	for _, c := range clips {
@@ -262,12 +242,14 @@ func (s *server) clipReviews(clips []store.Clip) (map[int64]score.Review, *visio
 			p.Done++
 			continue
 		}
-		pending, failed := s.Worker.VisionState(c.ID, c.MediaRevision)
-		if pending {
-			p.Waiting = append(p.Waiting, c.ID)
-		}
-		if failed {
-			p.Failed++
+		if aiActive {
+			pending, failed := s.Worker.VisionState(c.ID, c.MediaRevision)
+			if pending {
+				p.Waiting = append(p.Waiting, c.ID)
+			}
+			if failed {
+				p.Failed++
+			}
 		}
 	}
 	return reviews, &p
@@ -319,6 +301,7 @@ func (s *server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 		defer release()
 	}
 	s.cancelDraftRank(id, 5*time.Second)
+	s.cancelAIPipeline(id, 5*time.Second)
 	s.cancelMatrixCompose(id, 5*time.Second)
 	// Penghapusan tidak ikut batal bila klien menutup tab di tengah jalan:
 	// giliran asisten sudah dihentikan, jadi proyek jangan tertinggal

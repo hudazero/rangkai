@@ -764,7 +764,7 @@ func TestComposeMatrixCodeSlotsAndRepair(t *testing.T) {
   "formula": [{"nama": "F1", "hook": ["h1", "h2"], "body": ["b2"], "cta": ["c1", "c2"], "alasan": "Konsisten"}],
   "ditolak": [{"target": "B1", "jenis": "klip", "alasan": "Merek lain"}],
   "naskah_klip": [{"segmen": "b2", "teks_layar": "Seduh hangat", "narasi": "Seduh teh."}],
-  "kombinasi": [{"kode": "h2-b2-c2", "formula": "F1", "skor": 91, "rekomendasi": true, "judul": "Paling Pas", "alasan": "Lancar"}]
+  "kombinasi": [{"kode": "h2-b2-c2", "formula": "F1", "skor": 91, "rekomendasi": true, "judul": "Paling Pas", "alasan": "Lancar", "nilai": {"visual": 120, "ucapan": null, "produk": 88, "cerita": -5, "potongan": 70}}]
 }`))
 	})
 	res, err := c.ComposeMatrix(t.Context(), `{"klip":[],"kombinasi":[]}`)
@@ -779,5 +779,27 @@ func TestComposeMatrixCodeSlotsAndRepair(t *testing.T) {
 	}
 	if len(res.Items) != 1 || res.Items[0].Code != "H2-B2-C2" {
 		t.Fatalf("Items = %+v", res.Items)
+	}
+	r := res.Items[0].Ratings
+	if r == nil || r.Visual == nil || *r.Visual != 100 || r.Speech != nil || r.Product == nil || *r.Product != 88 || r.Story != nil || r.Cut == nil || *r.Cut != 70 {
+		t.Fatalf("Ratings = %+v", r)
+	}
+}
+
+func TestScoreMatrixItemsRepair(t *testing.T) {
+	var calls atomic.Int32
+	c := newLLMTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			io.WriteString(w, chatReply(`{"kombinasi":[]}`))
+			return
+		}
+		io.WriteString(w, chatReply(`{"kombinasi":[{"kode":"h1-b2-c1","skor":82,"judul":"Ulang","nilai":{"visual":80,"ucapan":null,"produk":85,"cerita":81,"potongan":77}}]}`))
+	})
+	items, err := c.ScoreMatrixItems(t.Context(), `{"kombinasi":[{"kode":"H1-B2-C1"}]}`)
+	if err != nil {
+		t.Fatalf("ScoreMatrixItems error = %v", err)
+	}
+	if calls.Load() != 2 || len(items) != 1 || items[0].Code != "H1-B2-C1" || items[0].Score != 82 || items[0].Ratings == nil || *items[0].Ratings.Story != 81 {
+		t.Fatalf("calls=%d items=%+v", calls.Load(), items)
 	}
 }

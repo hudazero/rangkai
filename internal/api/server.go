@@ -69,7 +69,9 @@ type Deps struct {
 	// Kosong berarti slot tidak diurutkan; hanya terisi bila ScoreVersion
 	// juga terisi.
 	RankVersion string
-	DraftRanker score.DraftRanker
+	DraftRanker    score.DraftRanker
+	LLMConcurrency int
+	ComposeTimeout time.Duration
 	// Static berisi file UI web. Boleh nil (hanya API).
 	Static fs.FS
 	// AllowedHosts adalah nama host tambahan (header Host, huruf kecil,
@@ -90,6 +92,8 @@ type server struct {
 	render          *RenderService
 	draftRanking    sync.Map
 	matrixComposing sync.Map
+	aiPipelines     sync.Map
+	aiPipelineErr   sync.Map
 
 	// Penghitung koneksi SSE asisten (lihat handleAgentStream).
 	sseMu        sync.Mutex
@@ -139,6 +143,8 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("POST /api/projects/{id}/drafts", s.handleSaveDraft)
 	mux.HandleFunc("POST /api/projects/{id}/drafts/analyze", s.handleAnalyzeDrafts)
 	mux.HandleFunc("POST /api/projects/{id}/drafts/compose", s.handleComposeMatrix)
+	mux.HandleFunc("POST /api/projects/{id}/ai/start", s.handleStartAIPipeline)
+	mux.HandleFunc("POST /api/projects/{id}/ai/stop", s.handleStopAIPipeline)
 	mux.HandleFunc("POST /api/projects/{id}/drafts/render-batch", s.handleRenderDraftBatch)
 	mux.HandleFunc("POST /api/projects/{id}/drafts/cuts", s.handleDraftCuts)
 	mux.HandleFunc("POST /api/projects/{id}/drafts/rank", s.handleRankDrafts)
@@ -161,16 +167,6 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/outputs/{id}/file", s.handleOutputFile)
 	mux.HandleFunc("DELETE /api/outputs/{id}", s.handleDeleteOutput)
 
-	mux.HandleFunc("GET /api/briefs", s.handleListBriefs)
-	mux.HandleFunc("POST /api/briefs", s.handleCreateBrief)
-	mux.HandleFunc("POST /api/briefs/generate", s.handleGenerateBrief)
-	mux.HandleFunc("GET /api/briefs/{id}", s.handleGetBrief)
-	mux.HandleFunc("PUT /api/briefs/{id}", s.handleUpdateBrief)
-	mux.HandleFunc("DELETE /api/briefs/{id}", s.handleDeleteBrief)
-	mux.HandleFunc("PUT /api/projects/{id}/brief", s.handleSetProjectBrief)
-
-	// Asisten AI (agent.go). POST ikut terlindungi CrossOriginProtection dan
-	// semuanya (termasuk stream SSE) melewati checkHost.
 	mux.HandleFunc("GET /api/projects/{id}/agent/state", s.handleAgentState)
 	mux.HandleFunc("GET /api/projects/{id}/agent/stream", s.handleAgentStream)
 	mux.HandleFunc("POST /api/projects/{id}/agent/messages", s.handleAgentMessage)

@@ -252,6 +252,18 @@ func (s *Store) SetDraftAI(ctx context.Context, projectID int64) error {
 	return nil
 }
 
+func (s *Store) ClearDraftAI(ctx context.Context, projectID int64) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE projects SET draft_ai_at = NULL WHERE id = ?`, projectID)
+	if err != nil {
+		return fmt.Errorf("menghapus status Draf AI proyek: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // DeleteProject menghapus proyek beserta klip dan output-nya (cascade).
 // File di disk dihapus oleh pemanggil.
 func (s *Store) DeleteProject(ctx context.Context, id int64) error {

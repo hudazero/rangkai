@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"rangkai/internal/ai"
 	"rangkai/internal/media"
@@ -453,20 +454,17 @@ func TestUploadDuplicateFile(t *testing.T) {
 
 	wantStatus(t, e.upload(t, p.ID, "hook", [2]string{"asli.mp4", "isi-sama"}), http.StatusCreated)
 
-	// File yang sama persis (nama berbeda, segmen berbeda) ditolak.
 	rec := e.upload(t, p.ID, "body", [2]string{"salinan.mp4", "isi-sama"})
-	wantStatus(t, rec, http.StatusConflict)
-	var conflict struct {
-		Error   string
+	wantStatus(t, rec, http.StatusCreated)
+	var single struct {
+		Clips   []store.Clip
 		Skipped []skippedFile
 	}
-	decode(t, rec, &conflict)
-	if !strings.Contains(conflict.Error, `"salinan.mp4"`) || !strings.Contains(conflict.Error, "H1 (asli.mp4)") ||
-		len(conflict.Skipped) != 1 || conflict.Skipped[0].DuplicateOf == 0 {
-		t.Fatalf("respons duplikat tidak sesuai: %+v", conflict)
+	decode(t, rec, &single)
+	if len(single.Clips) != 1 || single.Clips[0].Label != "B1" || len(single.Skipped) != 0 {
+		t.Fatalf("upload salinan ke body: %+v", single)
 	}
 
-	// Campuran: file baru disimpan, duplikat dilewati dan dilaporkan.
 	rec = e.upload(t, p.ID, "body", [2]string{"baru.mp4", "isi-baru"}, [2]string{"salinan2.mp4", "isi-sama"})
 	wantStatus(t, rec, http.StatusCreated)
 	var mixed struct {
@@ -474,42 +472,32 @@ func TestUploadDuplicateFile(t *testing.T) {
 		Skipped []skippedFile
 	}
 	decode(t, rec, &mixed)
-	if len(mixed.Clips) != 1 || mixed.Clips[0].Label != "B1" || len(mixed.Skipped) != 1 || mixed.Skipped[0].Name != "salinan2.mp4" {
+	if len(mixed.Clips) != 2 || len(mixed.Skipped) != 0 {
 		t.Fatalf("upload campuran: %+v", mixed)
 	}
 
-	// Dua file dalam satu upload yang sama persis: yang kedua dilewati.
 	rec = e.upload(t, p.ID, "cta", [2]string{"c.mp4", "isi-c"}, [2]string{"c-lagi.mp4", "isi-c"})
 	wantStatus(t, rec, http.StatusCreated)
 	decode(t, rec, &mixed)
-	if len(mixed.Clips) != 1 || len(mixed.Skipped) != 1 || !strings.Contains(mixed.Skipped[0].Reason, "C1") {
-		t.Fatalf("duplikat dalam satu upload: %+v", mixed)
+	if len(mixed.Clips) != 2 || len(mixed.Skipped) != 0 {
+		t.Fatalf("dua file identik dalam satu upload: %+v", mixed)
 	}
 
-	rec = e.upload(t, p.ID, "cta", [2]string{"x.mp4", "isi-sama"}, [2]string{"y.mp4", "isi-baru"})
-	wantStatus(t, rec, http.StatusConflict)
-	decode(t, rec, &conflict)
-	if !strings.Contains(conflict.Error, "Semua file (2)") || len(conflict.Skipped) != 2 {
-		t.Fatalf("semua duplikat: %+v", conflict)
-	}
-
-	// Proyek lain boleh memakai file yang sama.
 	wantStatus(t, e.upload(t, other.ID, "hook", [2]string{"asli.mp4", "isi-sama"}), http.StatusCreated)
 
 	clips, err := e.st.ListClips(context.Background(), p.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(clips) != 3 {
-		t.Fatalf("klip tersimpan = %d, ingin 3 (H1, B1, C1): %+v", len(clips), clips)
+	if len(clips) != 6 {
+		t.Fatalf("klip tersimpan = %d, ingin 6: %+v", len(clips), clips)
 	}
-	// File duplikat tidak boleh tertinggal di folder upload.
 	entries, err := os.ReadDir(filepath.Join(e.layout.ProjectDir(p.ID), "uploads"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 3 {
-		t.Fatalf("file di folder upload = %d, ingin 3", len(entries))
+	if len(entries) != 6 {
+		t.Fatalf("file di folder upload = %d, ingin 6", len(entries))
 	}
 }
 
@@ -1076,29 +1064,7 @@ func TestProjectSimilarClips(t *testing.T) {
 
 type fakeMatrixComposer struct {
 	*fakeRanker
-	calls    atomic.Int32
-	genCalls atomic.Int32
-}
-
-func (f *fakeMatrixComposer) GenerateScriptBrief(_ context.Context, in ai.BriefGenInput) (ai.GeneratedBrief, error) {
-	f.genCalls.Add(1)
-	return ai.GeneratedBrief{
-		Title:    in.Product + " Brief",
-		Product:  in.Product,
-		Audience: in.Audience,
-		Tone:     in.Tone,
-		Notes:    "Rekam dengan pencahayaan terang.",
-		Hooks: []ai.GeneratedTake{
-			{Script: "Coba " + in.Product + " sekarang!", Visual: "Pegang produk di dekat kamera", DurationSec: 4},
-			{Script: "Masih sering bingung pilih teh herbal?", Visual: "Close up seduhan teh", DurationSec: 5},
-		},
-		Bodies: []ai.GeneratedTake{
-			{Script: "", Visual: "Tuang air hangat ke gelas dan perlihatkan kemasan", DurationSec: 6},
-		},
-		CTAs: []ai.GeneratedTake{
-			{Script: "Cek keranjang kuning sebelum kehabisan.", Visual: "Tunjuk pojok kiri bawah sambil tersenyum", DurationSec: 4},
-		},
-	}, nil
+	calls atomic.Int32
 }
 
 func (f *fakeMatrixComposer) ComposeMatrix(_ context.Context, input string) (ai.MatrixResult, error) {
@@ -1246,6 +1212,11 @@ func TestComposeMatrixAndBatchRender(t *testing.T) {
 	if len(out.MatrixBrief.Formulas) != 1 || len(out.MatrixBrief.Rejections) != 1 || len(out.MatrixBrief.Scripts) != 18 {
 		t.Fatalf("formulas=%d rejections=%d scripts=%d", len(out.MatrixBrief.Formulas), len(out.MatrixBrief.Rejections), len(out.MatrixBrief.Scripts))
 	}
+	for key, sc := range out.MatrixBrief.Scripts {
+		if sc.Assessment == nil || !sc.Assessment.Scored || sc.Assessment.Confidence <= 0 {
+			t.Fatalf("kombinasi %s harus punya penilaian AI: %+v", key, sc.Assessment)
+		}
+	}
 	if len(out.Drafts[0].Segments) < 3 || len(out.Drafts[0].Segments[1].Layers) == 0 {
 		t.Fatalf("segmen visual tanpa narasi seharusnya mendapat layer teks: %+v", out.Drafts[0].Segments)
 	}
@@ -1294,79 +1265,6 @@ func TestComposeMatrixAndBatchRender(t *testing.T) {
 	}
 }
 
-func TestBriefsAndProjectIntegration(t *testing.T) {
-	composer := &fakeMatrixComposer{fakeRanker: &fakeRanker{}}
-	e := newEnv(t, 1<<20, func(d *Deps) {
-		d.LLMEnabled, d.ScoreVersion, d.DraftRanker = true, "v|uji", composer
-	})
-
-	rec := e.json(t, http.MethodPost, "/api/briefs/generate",
-		`{"product":"DetoGreen Tea","audience":"Ibu muda","tone":"Ramah","hook_count":2,"body_count":1,"cta_count":1,"save":true}`)
-	wantStatus(t, rec, http.StatusCreated)
-	var genOut struct {
-		Brief store.ScriptBrief `json:"brief"`
-	}
-	decode(t, rec, &genOut)
-	if genOut.Brief.ID == 0 || composer.genCalls.Load() != 1 || len(genOut.Brief.Takes.Hooks) != 2 {
-		t.Fatalf("generate brief = %+v, calls = %d", genOut.Brief, composer.genCalls.Load())
-	}
-
-	rec = e.json(t, http.MethodGet, "/api/briefs", "")
-	wantStatus(t, rec, http.StatusOK)
-	var listOut struct {
-		Briefs     []store.ScriptBrief `json:"briefs"`
-		LLMEnabled bool                `json:"llm_enabled"`
-	}
-	decode(t, rec, &listOut)
-	if len(listOut.Briefs) != 1 || !listOut.LLMEnabled {
-		t.Fatalf("list briefs = %+v", listOut)
-	}
-
-	rec = e.json(t, http.MethodPut, "/api/briefs/"+itoa(genOut.Brief.ID),
-		`{"title":"DetoGreen Edit","product":"DetoGreen Tea","audience":"Pekerja","tone":"Ringkas","notes":"Pakai gelas kaca","takes":{"hooks":[{"script":"Perut terasa berat?","visual":"Pegang perut","duration_sec":5}],"bodies":[],"ctas":[{"script":"Klik keranjang sekarang.","visual":"Angkat kaleng","duration_sec":4}]}}`)
-	wantStatus(t, rec, http.StatusOK)
-	decode(t, rec, &genOut)
-	if genOut.Brief.Title != "DetoGreen Edit" || genOut.Brief.Takes.Hooks[0].Label != "H1" {
-		t.Fatalf("update brief = %+v", genOut.Brief)
-	}
-
-	rec = e.json(t, http.MethodPost, "/api/projects",
-		`{"name":"Proyek Brief","width":1080,"height":1920,"fps":30,"brief_id":`+itoa(genOut.Brief.ID)+`}`)
-	wantStatus(t, rec, http.StatusCreated)
-	var proj store.Project
-	decode(t, rec, &proj)
-	if proj.BriefID == nil || *proj.BriefID != genOut.Brief.ID {
-		t.Fatalf("create project dengan brief_id = %+v", proj)
-	}
-
-	var detail struct {
-		Project     store.Project      `json:"project"`
-		ScriptBrief *store.ScriptBrief `json:"script_brief"`
-	}
-	decode(t, e.json(t, http.MethodGet, "/api/projects/"+itoa(proj.ID), ""), &detail)
-	if detail.ScriptBrief == nil || detail.ScriptBrief.Title != "DetoGreen Edit" {
-		t.Fatalf("GET project script_brief = %+v", detail.ScriptBrief)
-	}
-
-	rec = e.json(t, http.MethodPut, "/api/projects/"+itoa(proj.ID)+"/brief", `{"brief_id":null}`)
-	wantStatus(t, rec, http.StatusOK)
-	var unlinkOut struct {
-		Project     store.Project      `json:"project"`
-		ScriptBrief *store.ScriptBrief `json:"script_brief"`
-	}
-	decode(t, rec, &unlinkOut)
-	if unlinkOut.Project.BriefID != nil || unlinkOut.ScriptBrief != nil {
-		t.Fatalf("unlink brief = %+v", unlinkOut)
-	}
-
-	rec = e.json(t, http.MethodPut, "/api/projects/"+itoa(proj.ID)+"/brief", `{"brief_id":`+itoa(genOut.Brief.ID)+`}`)
-	wantStatus(t, rec, http.StatusOK)
-
-	wantStatus(t, e.json(t, http.MethodPost, "/api/projects", `{"name":"Invalid","width":1080,"height":1920,"fps":30,"brief_id":99999}`), http.StatusBadRequest)
-	wantStatus(t, e.json(t, http.MethodDelete, "/api/briefs/"+itoa(genOut.Brief.ID), ""), http.StatusNoContent)
-	wantStatus(t, e.json(t, http.MethodGet, "/api/briefs/"+itoa(genOut.Brief.ID), ""), http.StatusNotFound)
-}
-
 type fakeSmallModelComposer struct {
 	*fakeRanker
 }
@@ -1407,10 +1305,10 @@ func (f *fakeSmallModelComposer) ComposeMatrix(_ context.Context, _ string) (ai.
 	}, nil
 }
 
-func TestComposeMatrixDeterministicFilterAndOCRFuzzyMatch(t *testing.T) {
-	composer := &fakeSmallModelComposer{fakeRanker: &fakeRanker{}}
+func composeSmallModelMatrix(t *testing.T, ranker score.DraftRanker) ([]store.Draft, ai.MatrixBrief, map[int64]string) {
+	t.Helper()
 	e := newEnv(t, 1<<20, func(d *Deps) {
-		d.STTEnabled, d.LLMEnabled, d.ScoreVersion, d.DraftRanker = true, true, "v|cx/gpt-6-luna", composer
+		d.STTEnabled, d.LLMEnabled, d.ScoreVersion, d.DraftRanker = true, true, "v|cx/gpt-6-luna", ranker
 	})
 	ctx := context.Background()
 	p := e.createProject(t)
@@ -1495,7 +1393,45 @@ func TestComposeMatrixDeterministicFilterAndOCRFuzzyMatch(t *testing.T) {
 	for _, c := range clips {
 		labelByID[c.ID] = c.Label
 	}
-	for _, d := range out.Drafts {
+	return out.Drafts, out.MatrixBrief, labelByID
+}
+
+type fakeScoringComposer struct {
+	*fakeSmallModelComposer
+	scoreCalls atomic.Int32
+	sawJoins   atomic.Bool
+}
+
+func (f *fakeScoringComposer) ScoreMatrixItems(_ context.Context, input string) ([]ai.MatrixItemPlan, error) {
+	f.scoreCalls.Add(1)
+	var req struct {
+		Kombinasi []struct {
+			Code  string            `json:"kode"`
+			Joins []json.RawMessage `json:"sambungan"`
+		} `json:"kombinasi"`
+	}
+	if err := json.Unmarshal([]byte(input), &req); err != nil {
+		return nil, err
+	}
+	items := make([]ai.MatrixItemPlan, 0, len(req.Kombinasi))
+	for i, k := range req.Kombinasi {
+		if len(k.Joins) == 2 {
+			f.sawJoins.Store(true)
+		}
+		visual, story, cut := 70+i, 80, 75
+		items = append(items, ai.MatrixItemPlan{
+			Code:    k.Code,
+			Score:   70 + i,
+			Title:   "Dinilai ulang",
+			Ratings: &ai.MatrixItemRatings{Visual: &visual, Product: &story, Story: &story, Cut: &cut},
+		})
+	}
+	return items, nil
+}
+
+func TestComposeMatrixDeterministicFilterAndOCRFuzzyMatch(t *testing.T) {
+	drafts, brief, labelByID := composeSmallModelMatrix(t, &fakeSmallModelComposer{fakeRanker: &fakeRanker{}})
+	for _, d := range drafts {
 		for _, seg := range d.Segments {
 			lbl := labelByID[seg.ClipID]
 			if lbl == "B1" || lbl == "B3" || lbl == "H3" {
@@ -1504,6 +1440,32 @@ func TestComposeMatrixDeterministicFilterAndOCRFuzzyMatch(t *testing.T) {
 		}
 		if labelByID[d.Segments[1].ClipID] != "B2" || len(d.Segments[1].Layers) == 0 {
 			t.Fatalf("kombinasi %s tidak memakai B2 dengan layer teks naskah_klip: %+v", d.ComboKey, d.Segments[1])
+		}
+		sc := brief.Scripts[d.ComboKey]
+		if d.Score != 0 || d.Recommended || sc.Assessment == nil || sc.Assessment.Scored {
+			t.Fatalf("kombinasi %s tanpa nilai AI harus tanpa skor: score=%d rekomendasi=%v penilaian=%+v", d.ComboKey, d.Score, d.Recommended, sc.Assessment)
+		}
+		hasSpeech := labelByID[d.Segments[2].ClipID] == "C2"
+		if sc.Assessment.SpeechNA == hasSpeech {
+			t.Fatalf("kombinasi %s: ucapan_tidak_berlaku=%v, ingin %v", d.ComboKey, sc.Assessment.SpeechNA, !hasSpeech)
+		}
+	}
+}
+
+func TestComposeMatrixRescoresMissingCombos(t *testing.T) {
+	composer := &fakeScoringComposer{fakeSmallModelComposer: &fakeSmallModelComposer{fakeRanker: &fakeRanker{}}}
+	drafts, brief, _ := composeSmallModelMatrix(t, composer)
+	if composer.scoreCalls.Load() != 1 || !composer.sawJoins.Load() {
+		t.Fatalf("panggilan nilai ulang = %d, sambungan terkirim = %v; ingin 1 dan true", composer.scoreCalls.Load(), composer.sawJoins.Load())
+	}
+	for _, d := range drafts {
+		sc := brief.Scripts[d.ComboKey]
+		a := sc.Assessment
+		if d.Score < 70 || a == nil || !a.Scored || a.Ratings.Story == nil || *a.Ratings.Story != 80 || a.Ratings.Cut == nil {
+			t.Fatalf("kombinasi %s belum dinilai ulang AI: score=%d penilaian=%+v", d.ComboKey, d.Score, a)
+		}
+		if a.Confidence < 60 || !strings.Contains(d.Name, "Dinilai ulang") {
+			t.Fatalf("kombinasi %s: keyakinan=%d nama=%q", d.ComboKey, a.Confidence, d.Name)
 		}
 	}
 }
@@ -1612,4 +1574,302 @@ func TestProjectBrandingAndWatermarkEndpoints(t *testing.T) {
 	logoRec2 := httptest.NewRecorder()
 	e.h.ServeHTTP(logoRec2, httptest.NewRequest(http.MethodGet, base+"/watermark/logo", nil))
 	wantStatus(t, logoRec2, http.StatusNotFound)
+}
+
+func TestMatrixRejectionPairLabeledAsKlip(t *testing.T) {
+	validBucket := map[string]store.Segment{
+		"H2": store.SegmentHook,
+		"B2": store.SegmentBody,
+		"B3": store.SegmentBody,
+		"C1": store.SegmentCTA,
+	}
+	byID := map[int64]store.Clip{
+		1: {ID: 1, Label: "H2", Segment: store.SegmentHook},
+		2: {ID: 2, Label: "B2", Segment: store.SegmentBody},
+		3: {ID: 3, Label: "B3", Segment: store.SegmentBody},
+		4: {ID: 4, Label: "C1", Segment: store.SegmentCTA},
+	}
+	filter := newMatrixRejectionFilter([]ai.MatrixRejection{
+		{Target: "H2-B3", Kind: "klip", Reason: "Pasangan tidak cocok"},
+	}, validBucket)
+	if !filter.blocked(score.ComboRef{Label: "H2-B3-C1", ClipIDs: []int64{1, 3, 4}}, byID) {
+		t.Fatal("H2-B3-C1 seharusnya terblokir sebagai pasangan H2-B3")
+	}
+	if filter.blocked(score.ComboRef{Label: "H2-B2-C1", ClipIDs: []int64{1, 2, 4}}, byID) {
+		t.Fatal("H2-B2-C1 tidak boleh terblokir oleh penolakan pasangan H2-B3")
+	}
+}
+
+type fakeLargeComposer struct {
+	*fakeRanker
+	composeCalls atomic.Int32
+	scoreCalls   atomic.Int32
+	sawLargeMode atomic.Bool
+	mu           sync.Mutex
+	badClipFilter bool
+	scoresByCode map[string]int
+}
+
+func (f *fakeLargeComposer) ComposeMatrix(_ context.Context, input string) (ai.MatrixResult, error) {
+	f.composeCalls.Add(1)
+	var req struct {
+		ModeMatriks string            `json:"mode_matriks"`
+		Kombinasi   []json.RawMessage `json:"kombinasi"`
+	}
+	if err := json.Unmarshal([]byte(input), &req); err != nil {
+		return ai.MatrixResult{}, err
+	}
+	if req.ModeMatriks == "besar" && len(req.Kombinasi) == 0 {
+		f.sawLargeMode.Store(true)
+	}
+	return ai.MatrixResult{
+		Brief: ai.MatrixBrief{
+			Title:       "Matriks Besar Uji",
+			Summary:     "Formula meliputi seluruh segmen.",
+			MainProduct: "DetoGreen",
+			MainCaption: "Minum DetoGreen tiap hari.",
+			Formulas: []ai.MatrixFormula{{
+				Name:   "Formula Lengkap",
+				Hooks:  []string{"H1", "H2", "H3", "H4", "H5", "H6"},
+				Bodies: []string{"B1", "B2", "B3", "B4", "B5", "B6"},
+				CTAs:   []string{"C1", "C2", "C3", "C4"},
+				Reason: "Konsisten DetoGreen.",
+			}},
+			ClipScripts: []ai.MatrixSegmentScript{
+				{Label: "H1", OnScreenText: "Segar pagi", VoiceScript: "Segarkan pagi.", Position: "bottom", Style: "headline"},
+				{Label: "B1", OnScreenText: "DetoGreen harian", VoiceScript: "Seduh hangat.", Position: "bottom", Style: "headline"},
+				{Label: "C1", OnScreenText: "Klik keranjang", VoiceScript: "Cek DetoGreen sekarang.", Position: "bottom", Style: "cta"},
+			},
+		},
+	}, nil
+}
+
+func (f *fakeLargeComposer) ScoreMatrixItems(_ context.Context, input string) ([]ai.MatrixItemPlan, error) {
+	f.scoreCalls.Add(1)
+	var req struct {
+		Klip []struct {
+			Label string `json:"label"`
+		} `json:"klip"`
+		Kombinasi []struct {
+			Code     string   `json:"kode"`
+			Segments []string `json:"segmen"`
+		} `json:"kombinasi"`
+	}
+	if err := json.Unmarshal([]byte(input), &req); err != nil {
+		return nil, err
+	}
+	distinct := make(map[string]bool)
+	for _, k := range req.Kombinasi {
+		for _, s := range k.Segments {
+			distinct[strings.ToUpper(s)] = true
+		}
+	}
+	if len(req.Klip) > len(distinct) {
+		f.mu.Lock()
+		f.badClipFilter = true
+		f.mu.Unlock()
+	}
+	out := make([]ai.MatrixItemPlan, 0, len(req.Kombinasi))
+	for _, k := range req.Kombinasi {
+		code := normalizeComboCode(k.Code)
+		sc := 65
+		f.mu.Lock()
+		if v, ok := f.scoresByCode[code]; ok {
+			sc = v
+		}
+		f.mu.Unlock()
+		visual, product, story, cut := sc, min(100, sc+2), max(50, sc-1), max(50, sc-2)
+		out = append(out, ai.MatrixItemPlan{
+			Code:        code,
+			Score:       sc,
+			Recommended: sc >= 92,
+			Title:       "Versi " + code,
+			Reason:      "Skor kombinasi besar.",
+			Ratings:     &ai.MatrixItemRatings{Visual: &visual, Product: &product, Story: &story, Cut: &cut},
+		})
+	}
+	return out, nil
+}
+
+func TestComposeLargeMatrixBudget(t *testing.T) {
+	scoresByCode := make(map[string]int, 144)
+	allScores := make([]int, 0, 144)
+	idx := 0
+	for h := 1; h <= 6; h++ {
+		for b := 1; b <= 6; b++ {
+			for c := 1; c <= 4; c++ {
+				sc := 60 + (idx % 40)
+				code := "H" + itoa(int64(h)) + "-B" + itoa(int64(b)) + "-C" + itoa(int64(c))
+				scoresByCode[code] = sc
+				allScores = append(allScores, sc)
+				idx++
+			}
+		}
+	}
+	composer := &fakeLargeComposer{fakeRanker: &fakeRanker{}, scoresByCode: scoresByCode}
+	e := newEnv(t, 1<<20, func(d *Deps) {
+		d.STTEnabled, d.LLMEnabled, d.ScoreVersion, d.DraftRanker = true, true, "v|uji", composer
+	})
+	ctx := context.Background()
+	p := e.createProject(t)
+	var hooks, bodies, ctas [][2]string
+	for i := 1; i <= 6; i++ {
+		hooks = append(hooks, [2]string{"h" + itoa(int64(i)) + ".mp4", "hook-" + itoa(int64(i))})
+		bodies = append(bodies, [2]string{"b" + itoa(int64(i)) + ".mp4", "body-" + itoa(int64(i))})
+	}
+	for i := 1; i <= 4; i++ {
+		ctas = append(ctas, [2]string{"c" + itoa(int64(i)) + ".mp4", "cta-" + itoa(int64(i))})
+	}
+	wantStatus(t, e.upload(t, p.ID, "hook", hooks...), http.StatusCreated)
+	wantStatus(t, e.upload(t, p.ID, "body", bodies...), http.StatusCreated)
+	wantStatus(t, e.upload(t, p.ID, "cta", ctas...), http.StatusCreated)
+	e.markReady(t)
+
+	if _, err := e.st.QueueTranscripts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	times := []float64{0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8}
+	samples := make([]ai.VisualSample, 9)
+	for i := range samples {
+		samples[i] = ai.VisualSample{Frame: i + 1, Status: "terlihat"}
+	}
+	for {
+		c, ok, err := e.st.ClaimTranscript(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		if _, err := e.st.FinishTranscript(ctx, c.ID, "", nil); err != nil {
+			t.Fatal(err)
+		}
+		vraw, _ := json.Marshal(score.ClipVision{
+			Visual: ai.Visual{
+				Product:  "DetoGreen",
+				Keywords: []string{"DetoGreen"},
+				Start:    "Awal jelas",
+				Action:   "Aksi produk",
+				End:      "Akhir jelas",
+				Times:    times,
+				Samples:  samples,
+				Creative: &ai.Creative{Hook: 4, Appeal: 4, Composition: 4, Retention: 4, Reason: "Jelas."},
+			},
+		})
+		if err := e.st.SaveVision(ctx, c.ID, c.MediaRevision, ai.VisionVersion("v|uji"), string(vraw), []byte("jpg")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rec := e.json(t, http.MethodPost, "/api/projects/"+itoa(p.ID)+"/drafts/compose", `{"instruction":""}`)
+	wantStatus(t, rec, http.StatusOK)
+	var out struct {
+		Drafts      []store.Draft  `json:"drafts"`
+		MatrixBrief ai.MatrixBrief `json:"matrix_brief"`
+	}
+	decode(t, rec, &out)
+	if composer.composeCalls.Load() != 1 || !composer.sawLargeMode.Load() {
+		t.Fatalf("composeCalls=%d sawLargeMode=%v, ingin 1 dan true", composer.composeCalls.Load(), composer.sawLargeMode.Load())
+	}
+	if composer.scoreCalls.Load() < 1 {
+		t.Fatalf("scoreCalls=%d, ingin >= 1", composer.scoreCalls.Load())
+	}
+	composer.mu.Lock()
+	badFilter := composer.badClipFilter
+	composer.mu.Unlock()
+	if badFilter {
+		t.Fatal("ScoreMatrixItems mengirim klip melebihi segmen di chunk")
+	}
+	if len(out.Drafts) != 125 || out.MatrixBrief.FormulaMatches != 144 || out.MatrixBrief.QuotaTrimmed != 19 {
+		t.Fatalf("drafts=%d brief=%+v, ingin 125 / lolos_formula=144 / dipangkas_kuota=19", len(out.Drafts), out.MatrixBrief)
+	}
+	gotScores := make([]int, 0, len(out.Drafts))
+	for _, d := range out.Drafts {
+		sc := out.MatrixBrief.Scripts[d.ComboKey]
+		if d.Score <= 0 || sc.Assessment == nil || !sc.Assessment.Scored {
+			t.Fatalf("draf %s belum dinilai AI: score=%d assessment=%+v", d.ComboKey, d.Score, sc.Assessment)
+		}
+		gotScores = append(gotScores, d.Score)
+	}
+	slices.Sort(allScores)
+	slices.Reverse(allScores)
+	slices.Sort(gotScores)
+	slices.Reverse(gotScores)
+	if !slices.Equal(gotScores, allScores[:125]) {
+		t.Fatalf("skor top 125 tidak cocok: got[0..5]=%v want[0..5]=%v minGot=%d maxDrop=%d",
+			gotScores[:5], allScores[:5], gotScores[len(gotScores)-1], allScores[125])
+	}
+}
+
+func TestStartAndStopAIPipeline(t *testing.T) {
+	composer := &fakeMatrixComposer{fakeRanker: &fakeRanker{}}
+	e := newEnv(t, 1<<20, func(d *Deps) {
+		d.STTEnabled, d.LLMEnabled, d.ScoreVersion, d.DraftRanker, d.LLMConcurrency = false, true, "v|uji", composer, 4
+	})
+	ctx := context.Background()
+	p := e.createProject(t)
+
+	wantStatus(t, e.upload(t, p.ID, "hook", [2]string{"h1.mp4", "h1"}), http.StatusCreated)
+	wantStatus(t, e.upload(t, p.ID, "body", [2]string{"b1.mp4", "b1"}, [2]string{"b2.mp4", "b2"}), http.StatusCreated)
+	wantStatus(t, e.upload(t, p.ID, "cta", [2]string{"c1.mp4", "c1"}), http.StatusCreated)
+	projAfterUpload, err := e.st.GetProject(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if projAfterUpload.DraftAIAt != nil {
+		t.Fatalf("DraftAIAt seharusnya nil setelah upload, dapat %v", *projAfterUpload.DraftAIAt)
+	}
+
+	e.markReady(t)
+	clips, err := e.st.ListClips(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range clips {
+		vraw, _ := json.Marshal(score.ClipVision{
+			Visual: ai.Visual{
+				Product:  "DetoGreen Herbal",
+				Keywords: []string{"DetoGreen"},
+				Start:    "Produk jelas",
+				Action:   "Minum produk",
+				End:      "Kemasan jelas",
+			},
+		})
+		if err := e.st.SaveVision(ctx, c.ID, c.MediaRevision, ai.VisionVersion("v|uji"), string(vraw), []byte("jpg")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	startRec := e.json(t, http.MethodPost, "/api/projects/"+itoa(p.ID)+"/ai/start", `{"instruction":"Utamakan produk"}`)
+	wantStatus(t, startRec, http.StatusAccepted)
+
+	deadline := time.Now().Add(4 * time.Second)
+	var projResp struct {
+		Project    store.Project        `json:"project"`
+		Drafts     []store.Draft        `json:"drafts"`
+		AIPipeline aiPipelineStatusView `json:"ai_pipeline"`
+	}
+	for time.Now().Before(deadline) {
+		getRec := e.do(t, http.MethodGet, "/api/projects/"+itoa(p.ID), nil, "")
+		wantStatus(t, getRec, http.StatusOK)
+		decode(t, getRec, &projResp)
+		if !projResp.AIPipeline.Running && len(projResp.Drafts) > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if projResp.AIPipeline.Running || len(projResp.Drafts) == 0 || projResp.Project.DraftAIAt == nil {
+		t.Fatalf("pipeline belum selesai dengan benar: running=%v drafts=%d draftAIAt=%v err=%q",
+			projResp.AIPipeline.Running, len(projResp.Drafts), projResp.Project.DraftAIAt, projResp.AIPipeline.Error)
+	}
+
+	stopRec := e.json(t, http.MethodPost, "/api/projects/"+itoa(p.ID)+"/ai/stop", `{}`)
+	wantStatus(t, stopRec, http.StatusOK)
+	afterStop, err := e.st.GetProject(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterStop.DraftAIAt != nil {
+		t.Fatalf("DraftAIAt seharusnya nil setelah /ai/stop, dapat %v", *afterStop.DraftAIAt)
+	}
 }

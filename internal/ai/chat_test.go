@@ -631,6 +631,13 @@ func TestChatVisionPlainFallback(t *testing.T) {
 }
 
 func TestNemotronModelTuning(t *testing.T) {
+	if maxTok, kw := modelTuning("", "nvidia/nemotron-3-ultra-550b-a55b"); maxTok != 8192 || kw["enable_thinking"] != false {
+		t.Fatalf("modelTuning ultra = (%d, %v), ingin (8192, enable_thinking=false)", maxTok, kw)
+	}
+	if maxTok, kw := modelTuning("", "nvidia/nemotron-3.5-super-vl-120b-a12b"); maxTok != 2048 || kw["enable_thinking"] != false {
+		t.Fatalf("modelTuning vl = (%d, %v), ingin (2048, enable_thinking=false)", maxTok, kw)
+	}
+
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
@@ -638,23 +645,23 @@ func TestNemotronModelTuning(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode body: %v", err)
 		}
+		if body["max_tokens"] != float64(8192) {
+			t.Errorf("panggilan %d max_tokens = %v, ingin 8192", n, body["max_tokens"])
+		}
+		kw, _ := body["chat_template_kwargs"].(map[string]any)
+		if kw == nil || kw["enable_thinking"] != false {
+			t.Errorf("panggilan %d chat_template_kwargs = %v, ingin enable_thinking=false", n, body["chat_template_kwargs"])
+		}
 		if n == 1 {
-			if body["max_tokens"] != float64(4096) {
-				t.Errorf("max_tokens = %v, ingin 4096", body["max_tokens"])
-			}
-			kw, _ := body["chat_template_kwargs"].(map[string]any)
-			if kw == nil || kw["enable_thinking"] != false {
-				t.Errorf("chat_template_kwargs = %v, ingin enable_thinking=false", body["chat_template_kwargs"])
-			}
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"error":{"message":"unsupported response_format"}}`)
 			return
 		}
-		if _, ok := body["max_tokens"]; ok {
-			t.Errorf("mode plain tidak boleh mengirim max_tokens")
+		if _, ok := body["temperature"]; ok {
+			t.Errorf("mode plain tidak boleh mengirim temperature")
 		}
-		if _, ok := body["chat_template_kwargs"]; ok {
-			t.Errorf("mode plain tidak boleh mengirim chat_template_kwargs")
+		if _, ok := body["response_format"]; ok {
+			t.Errorf("mode plain tidak boleh mengirim response_format")
 		}
 		io.WriteString(w, `{"choices":[{"message":{"content":"{\"ok\":true}"}}]}`)
 	}))
@@ -676,6 +683,134 @@ func TestNemotronModelTuning(t *testing.T) {
 	if got != `{"ok":true}` || calls.Load() != 2 {
 		t.Errorf("got=%q calls=%d", got, calls.Load())
 	}
+}
+
+func TestLLMThinkingAndUsageTelemetry(t *testing.T) {
+	for _, wantThinking := range []bool{true, false} {
+		name := fmt.Sprintf("qwen thinking=%v", wantThinking)
+		t.Run(name, func(t *testing.T) {
+			var gotMaxTokens float64
+			var gotThinking any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Fatalf("decode body: %v", err)
+				}
+				if v, ok := body["max_tokens"].(float64); ok {
+					gotMaxTokens = v
+				}
+				if kw, ok := body["chat_template_kwargs"].(map[string]any); ok {
+					gotThinking = kw["enable_thinking"]
+				}
+				io.WriteString(w, `{"choices":[{"message":{"content":"{\"ok\":true}"}}]}`)
+			}))
+			t.Cleanup(srv.Close)
+
+			c := New(config.AI{
+				BaseURL:     srv.URL + "/v1",
+				APIKey:      testKey,
+				LLMModel:    "qwen/qwen4-35b-a3b",
+				LLMThinking: wantThinking,
+			}, srv.Client())
+			c.backoff = func(int) time.Duration { return time.Millisecond }
+
+			if _, err := c.chatJSON(context.Background(), []chatMessage{{Role: "user", Content: "uji"}}); err != nil {
+				t.Fatalf("chatJSON err = %v", err)
+			}
+			if gotThinking != wantThinking {
+				t.Fatalf("enable_thinking = %v, ingin %v", gotThinking, wantThinking)
+			}
+			wantMax := float64(0)
+			if wantThinking {
+				wantMax = float64(thinkingMaxTokens)
+			}
+			if gotMaxTokens != wantMax {
+				t.Fatalf("max_tokens = %v, ingin %v", gotMaxTokens, wantMax)
+			}
+		})
+	}
+
+	t.Run("parseChatHTTPResponseUsage", func(t *testing.T) {
+		c := &Client{}
+		raw := `{"choices":[{"message":{"content":"{\"ok\":true}","reasoning_content":"abc"}}],"usage":{"prompt_tokens":10,"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":7}}}`
+		content, usage, err := c.parseChatHTTPResponseUsage(context.Background(), strings.NewReader(raw))
+		if err != nil {
+			t.Fatalf("parseChatHTTPResponseUsage err = %v", err)
+		}
+		if content != `{"ok":true}` {
+			t.Fatalf("content = %q", content)
+		}
+		if usage.PromptTokens != 10 || usage.CompletionTokens != 20 || usage.ReasoningTokens != 7 || usage.ReasoningChars != 3 {
+			t.Fatalf("usage = %+v, ingin prompt=10 completion=20 reasoning=7 chars=3", usage)
+		}
+	})
+
+	t.Run("nvidia default reasoning token budget", func(t *testing.T) {
+		nv := &Client{baseURL: "https://integrate.api.nvidia.com/v1"}
+		tok, kw, th := nv.textTuning("moonshotai/kimi-k3.1-pro", 8192, nil)
+		if tok != thinkingMaxTokens || kw != nil || th {
+			t.Fatalf("nvidia textTuning = (%d, %v, %v), ingin (%d, nil, false)", tok, kw, th, thinkingMaxTokens)
+		}
+		local := &Client{baseURL: "http://127.0.0.1:1/v1"}
+		tok, kw, th = local.textTuning("moonshotai/kimi-k3.1-pro", 8192, nil)
+		if tok != 8192 || kw != nil || th {
+			t.Fatalf("local textTuning = (%d, %v, %v), ingin (8192, nil, false)", tok, kw, th)
+		}
+	})
+
+	t.Run("minimax thinking omits response_format", func(t *testing.T) {
+		for _, wantThinking := range []bool{true, false} {
+			t.Run(fmt.Sprintf("thinking=%v", wantThinking), func(t *testing.T) {
+				var gotThinking any
+				var gotMaxTokens float64
+				var hasTemp, hasRespFmt bool
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Fatalf("decode body: %v", err)
+					}
+					if v, ok := body["max_tokens"].(float64); ok {
+						gotMaxTokens = v
+					}
+					if kw, ok := body["chat_template_kwargs"].(map[string]any); ok {
+						gotThinking = kw["enable_thinking"]
+					}
+					_, hasTemp = body["temperature"]
+					_, hasRespFmt = body["response_format"]
+					io.WriteString(w, `{"choices":[{"message":{"content":"{\"ok\":true}","reasoning_content":"ok"}}]}`)
+				}))
+				t.Cleanup(srv.Close)
+
+				c := New(config.AI{
+					BaseURL:     srv.URL + "/v1",
+					APIKey:      testKey,
+					LLMModel:    "minimaxai/minimax-m3.1-flash",
+					LLMThinking: wantThinking,
+				}, srv.Client())
+				c.backoff = func(int) time.Duration { return time.Millisecond }
+
+				if _, err := c.chatJSON(context.Background(), []chatMessage{{Role: "user", Content: "uji"}}); err != nil {
+					t.Fatalf("chatJSON err = %v", err)
+				}
+				if gotThinking != wantThinking {
+					t.Fatalf("enable_thinking = %v, ingin %v", gotThinking, wantThinking)
+				}
+				if !hasTemp {
+					t.Fatalf("ingin temperature terkirim")
+				}
+				if wantThinking {
+					if hasRespFmt {
+						t.Fatalf("minimax thinking=true tidak boleh mengirim response_format")
+					}
+					if gotMaxTokens != float64(thinkingMaxTokens) {
+						t.Fatalf("max_tokens = %v, ingin %d", gotMaxTokens, thinkingMaxTokens)
+					}
+				} else if !hasRespFmt {
+					t.Fatalf("minimax thinking=false harus mengirim response_format")
+				}
+			})
+		}
+	})
 }
 
 func TestDescribeClipVideoAndFallback(t *testing.T) {

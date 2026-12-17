@@ -56,10 +56,29 @@ func encodeSegments(segs []subtitle.Segment) (string, error) {
 	return string(raw), nil
 }
 
-// QueueTranscripts mengantrikan transkrip untuk klip siap yang belum punya
-// transkrip. Klip tanpa audio langsung ditandai "skipped". Mengembalikan
-// jumlah klip yang diantrikan.
 func (s *Store) QueueTranscripts(ctx context.Context) (int64, error) {
+	return s.queueTranscriptsWhere(ctx, ``, false)
+}
+
+func (s *Store) QueueStartedTranscripts(ctx context.Context) (int64, error) {
+	return s.queueTranscriptsWhere(ctx, `AND project_id IN (SELECT id FROM projects WHERE arranged_at IS NOT NULL OR draft_ai_at IS NOT NULL)`, false)
+}
+
+func (s *Store) QueueProjectTranscripts(ctx context.Context, projectID int64) (int64, error) {
+	return s.queueTranscriptsWhere(ctx, `AND project_id = ?`, true, projectID)
+}
+
+func (s *Store) UnqueueProjectTranscripts(ctx context.Context, projectID int64) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE clips SET transcript_status = 'none'
+		WHERE project_id = ? AND transcript_status = 'queued'`, projectID)
+	if err != nil {
+		return fmt.Errorf("membatalkan antrian transkrip: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) queueTranscriptsWhere(ctx context.Context, extraWhere string, includeFailed bool, args ...any) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("mengantrikan transkrip: %w", err)
@@ -67,12 +86,16 @@ func (s *Store) QueueTranscripts(ctx context.Context) (int64, error) {
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE clips SET transcript_status = 'skipped', transcript_error = ''
-		WHERE status = 'ready' AND transcript_status = 'none' AND NOT has_audio`); err != nil {
+		WHERE status = 'ready' AND transcript_status = 'none' AND NOT has_audio `+extraWhere, args...); err != nil {
 		return 0, fmt.Errorf("mengantrikan transkrip: %w", err)
+	}
+	statuses := `('none')`
+	if includeFailed {
+		statuses = `('none', 'failed')`
 	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE clips SET transcript_status = 'queued', transcript_error = ''
-		WHERE status = 'ready' AND transcript_status = 'none' AND has_audio`)
+		WHERE status = 'ready' AND transcript_status IN `+statuses+` AND has_audio `+extraWhere, args...)
 	if err != nil {
 		return 0, fmt.Errorf("mengantrikan transkrip: %w", err)
 	}

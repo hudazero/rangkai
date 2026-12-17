@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
+	"unicode/utf8"
 )
 
 // maxChatBody membatasi ukuran jawaban chat yang dibaca dari server.
@@ -80,10 +82,26 @@ type chatRequest struct {
 type chatResponse struct {
 	Choices []struct {
 		Message struct {
-			Content json.RawMessage `json:"content"`
+			Content          json.RawMessage `json:"content"`
+			ReasoningContent string          `json:"reasoning_content"`
+			Reasoning        string          `json:"reasoning"`
 		} `json:"message"`
 	} `json:"choices"`
 	Error json.RawMessage `json:"error"`
+	Usage struct {
+		PromptTokens            int `json:"prompt_tokens"`
+		CompletionTokens        int `json:"completion_tokens"`
+		CompletionTokensDetails struct {
+			ReasoningTokens int `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
+	} `json:"usage"`
+}
+
+type chatUsage struct {
+	PromptTokens     int
+	CompletionTokens int
+	ReasoningTokens  int
+	ReasoningChars   int
 }
 
 // chatJSON mengirim percakapan ke /chat/completions dan mengembalikan isi
@@ -98,9 +116,9 @@ func (c *Client) chatJSON(ctx context.Context, msgs []chatMessage) (string, erro
 	if c == nil {
 		return "", ErrLLMDisabled
 	}
-	content, err := c.chatJSONWithModel(ctx, c.llmModel, &c.plainChat, msgs)
+	content, err := c.chatJSONWithModel(ctx, c.llmModel, &c.plainChat, msgs, true)
 	if c.canFallback(ctx, c.llmModel, err) {
-		if fb, fbErr := c.chatJSONWithModel(ctx, c.fallbackModel, &c.plainFallbackChat, msgs); fbErr == nil {
+		if fb, fbErr := c.chatJSONWithModel(ctx, c.fallbackModel, &c.plainFallbackChat, msgs, true); fbErr == nil {
 			return fb, nil
 		}
 	}
@@ -115,9 +133,9 @@ func (c *Client) chatVisionJSON(ctx context.Context, msgs []chatMessage) (string
 	if model == "" {
 		model = c.llmModel
 	}
-	content, err := c.chatJSONWithModel(ctx, model, &c.plainVisionChat, msgs)
+	content, err := c.chatJSONWithModel(ctx, model, &c.plainVisionChat, msgs, false)
 	if c.canFallback(ctx, model, err) {
-		if fb, fbErr := c.chatJSONWithModel(ctx, c.fallbackModel, &c.plainFallbackVision, msgs); fbErr == nil {
+		if fb, fbErr := c.chatJSONWithModel(ctx, c.fallbackModel, &c.plainFallbackVision, msgs, false); fbErr == nil {
 			return fb, nil
 		}
 	}
@@ -136,10 +154,10 @@ func (c *Client) chatVideoJSON(ctx context.Context, msgs []chatMessage) (string,
 		return "", ErrLLMDisabled
 	}
 	plain := c.plainVideoChat.Load()
-	content, err := c.chatOnceModel(ctx, model, msgs, plain)
+	content, err := c.chatOnceModel(ctx, model, msgs, plain, false)
 	if err != nil && !plain && (rejectsJSONMode(err) || rejectsImage(err)) {
 		c.plainVideoChat.Store(true)
-		content, err = c.chatOnceModel(ctx, model, msgs, true)
+		content, err = c.chatOnceModel(ctx, model, msgs, true, false)
 	}
 	if err != nil && c.canFallback(ctx, model, err) {
 		var apiErr *APIError
@@ -172,16 +190,16 @@ func rejectsVideo(err error) bool {
 	return false
 }
 
-func (c *Client) chatJSONWithModel(ctx context.Context, model string, plainFlag *atomic.Bool, msgs []chatMessage) (string, error) {
+func (c *Client) chatJSONWithModel(ctx context.Context, model string, plainFlag *atomic.Bool, msgs []chatMessage, text bool) (string, error) {
 	if c == nil || model == "" {
 		return "", ErrLLMDisabled
 	}
 	plain := plainFlag.Load()
-	content, err := c.chatOnceModel(ctx, model, msgs, plain)
+	content, err := c.chatOnceModel(ctx, model, msgs, plain, text)
 	hasImage := len(msgs) > 1 && msgs[1].Image != ""
 	if err != nil && !plain && (rejectsJSONMode(err) || (hasImage && rejectsImage(err))) {
 		plainFlag.Store(true)
-		content, err = c.chatOnceModel(ctx, model, msgs, true)
+		content, err = c.chatOnceModel(ctx, model, msgs, true, text)
 	}
 	if err != nil && hasImage && rejectsImage(err) {
 		return "", ErrNoVision
@@ -212,7 +230,10 @@ func rejectsImage(err error) bool {
 func modelTuning(baseURL, model string) (int, map[string]any) {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if strings.HasPrefix(m, "nvidia/nemotron-") {
-		return 4096, map[string]any{"enable_thinking": false}
+		if strings.Contains(m, "-vl") {
+			return 2048, map[string]any{"enable_thinking": false}
+		}
+		return 8192, map[string]any{"enable_thinking": false}
 	}
 	if strings.Contains(strings.ToLower(baseURL), "nvidia.com") {
 		return 8192, nil
@@ -220,56 +241,136 @@ func modelTuning(baseURL, model string) (int, map[string]any) {
 	return 0, nil
 }
 
-func (c *Client) chatOnceModel(ctx context.Context, model string, msgs []chatMessage, plain bool) (string, error) {
+func supportsThinkingKwarg(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(m, "nvidia/nemotron-") || strings.HasPrefix(m, "qwen/") || strings.HasPrefix(m, "minimaxai/")
+}
+
+func thinkingNeedsPlainJSON(model string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "minimaxai/")
+}
+
+const thinkingMaxTokens = 32768
+
+func (c *Client) textTuning(model string, maxTokens int, kwargs map[string]any) (int, map[string]any, bool) {
+	if !supportsThinkingKwarg(model) {
+		if c != nil && strings.Contains(strings.ToLower(c.baseURL), "nvidia.com") {
+			return max(maxTokens, thinkingMaxTokens), kwargs, false
+		}
+		return maxTokens, kwargs, false
+	}
+	if c.llmThinking {
+		return max(maxTokens, thinkingMaxTokens), map[string]any{"enable_thinking": true}, true
+	}
+	return maxTokens, map[string]any{"enable_thinking": false}, false
+}
+
+func (c *Client) chatOnceModel(ctx context.Context, model string, msgs []chatMessage, plain, text bool) (string, error) {
 	req := chatRequest{Model: model, Messages: msgs}
+	req.MaxTokens, req.ChatTemplateKwargs = modelTuning(c.baseURL, model)
+	thinking := false
+	if text {
+		req.MaxTokens, req.ChatTemplateKwargs, thinking = c.textTuning(model, req.MaxTokens, req.ChatTemplateKwargs)
+	}
 	if !plain {
 		zero := 0.0
 		req.Temperature = &zero
-		req.ResponseFormat = &responseFormat{Type: "json_object"}
-		req.MaxTokens, req.ChatTemplateKwargs = modelTuning(c.baseURL, model)
+		if !(thinking && thinkingNeedsPlainJSON(model)) {
+			req.ResponseFormat = &responseFormat{Type: "json_object"}
+		}
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
 		return "", fmt.Errorf("menyiapkan permintaan chat: %w", err)
 	}
 
-	resp, err := c.do(ctx, http.MethodPost, "/chat/completions", "application/json",
+	start := time.Now()
+	resp, slotIdx, err := c.doWithSlot(ctx, http.MethodPost, "/chat/completions", "application/json",
 		func() io.Reader { return bytes.NewReader(body) })
 	if err != nil {
+		c.logCall(model, text, thinking, slotIdx, time.Since(start), chatUsage{}, err)
 		return "", err
 	}
 	defer resp.Body.Close()
 
-	return c.parseChatHTTPResponse(ctx, resp.Body)
+	content, usage, err := c.parseChatHTTPResponseUsage(ctx, resp.Body)
+	c.logCall(model, text, thinking, slotIdx, time.Since(start), usage, err)
+	return content, err
+}
+
+func (c *Client) logCall(model string, text, thinking bool, slotIdx int, took time.Duration, u chatUsage, err error) {
+	kind := "visual"
+	if text {
+		kind = "teks"
+	}
+	c.logCallKind(model, kind, thinking, slotIdx, took, u, err)
+}
+
+func (c *Client) logCallKind(model, kind string, thinking bool, slotIdx int, took time.Duration, u chatUsage, err error) {
+	if c == nil || c.log == nil {
+		return
+	}
+	attrs := []any{
+		"model", model,
+		"jenis", kind,
+		"thinking", thinking,
+		"waktu_ms", took.Milliseconds(),
+		"token_masuk", u.PromptTokens,
+		"token_keluar", u.CompletionTokens,
+		"token_berpikir", u.ReasoningTokens,
+		"karakter_berpikir", u.ReasoningChars,
+	}
+	if len(c.keyPool) > 1 && slotIdx >= 0 {
+		attrs = append(attrs, "api_slot", slotIdx+1)
+	}
+	if err != nil {
+		attrs = append(attrs, "err", c.redact(err.Error()))
+	}
+	c.log.Info("panggilan AI", attrs...)
 }
 
 func (c *Client) parseChatHTTPResponse(ctx context.Context, body io.Reader) (string, error) {
+	content, _, err := c.parseChatHTTPResponseUsage(ctx, body)
+	return content, err
+}
+
+func (c *Client) parseChatHTTPResponseUsage(ctx context.Context, body io.Reader) (string, chatUsage, error) {
 	data, err := c.readChatBody(body)
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", chatUsage{}, ctx.Err()
 		}
-		return "", err
+		return "", chatUsage{}, err
 	}
 
 	var out chatResponse
 	if err := json.NewDecoder(bytes.NewReader(data)).Decode(&out); err != nil {
-		return "", fmt.Errorf("%w: %s", ErrBadAnswer, c.redact(err.Error()))
+		return "", chatUsage{}, fmt.Errorf("%w: %s", ErrBadAnswer, c.redact(err.Error()))
+	}
+	usage := chatUsage{
+		PromptTokens:     out.Usage.PromptTokens,
+		CompletionTokens: out.Usage.CompletionTokens,
+		ReasoningTokens:  out.Usage.CompletionTokensDetails.ReasoningTokens,
 	}
 	if len(out.Choices) == 0 {
 		if hasJSONValue(out.Error) {
-			return "", &APIError{Status: embeddedErrorStatus(out.Error), Message: c.errorText(data)}
+			return "", usage, &APIError{Status: embeddedErrorStatus(out.Error), Message: c.errorText(data)}
 		}
-		return "", fmt.Errorf("%w: jawaban kosong", ErrBadAnswer)
+		return "", usage, fmt.Errorf("%w: jawaban kosong", ErrBadAnswer)
 	}
-	content, err := messageText(out.Choices[0].Message.Content)
+	msg := out.Choices[0].Message
+	usage.ReasoningChars = utf8.RuneCountInString(msg.ReasoningContent) + utf8.RuneCountInString(msg.Reasoning)
+	content, err := messageText(msg.Content)
 	if err != nil {
-		return "", fmt.Errorf("%w: %s", ErrBadAnswer, c.redact(err.Error()))
+		return "", usage, fmt.Errorf("%w: %s", ErrBadAnswer, c.redact(err.Error()))
+	}
+	if i := strings.LastIndex(content, "</think>"); i >= 0 {
+		usage.ReasoningChars += utf8.RuneCountInString(content[:i])
 	}
 	if strings.TrimSpace(content) == "" {
-		return "", fmt.Errorf("%w: jawaban kosong", ErrBadAnswer)
+		return "", usage, fmt.Errorf("%w: jawaban kosong", ErrBadAnswer)
 	}
-	return content, nil
+	return content, usage, nil
 }
 
 // readChatBody membaca body jawaban sukses paling banyak maxChatBody byte.

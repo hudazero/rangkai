@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"rangkai/internal/ai"
@@ -133,12 +134,43 @@ func (w *Worker) nextScore(ctx context.Context) bool {
 	}
 	switch {
 	case len(w.visionJobs) > 0:
-		job := w.visionJobs[0]
-		w.visionJobs = w.visionJobs[1:]
-		w.describeOne(ctx, job)
-		if len(w.visionJobs) == 0 || !w.visionReady() {
+		vw := max(1, w.opts.VisionWorkers)
+		if vw <= 1 || len(w.visionJobs) == 1 {
+			job := w.visionJobs[0]
+			w.visionJobs = w.visionJobs[1:]
+			w.describeOne(ctx, job)
+			if len(w.visionJobs) == 0 || !w.visionReady() {
+				w.scoreDirty.Store(true)
+			}
+		} else {
+			batch := w.visionJobs
+			w.visionJobs = nil
+			sem := make(chan struct{}, vw)
+			var wg sync.WaitGroup
+			for _, job := range batch {
+				if ctx.Err() != nil || w.ScorePaused() != "" || !w.canRunVision() {
+					break
+				}
+				wg.Add(1)
+				go func(jb visionJob) {
+					defer wg.Done()
+					select {
+					case sem <- struct{}{}:
+					case <-ctx.Done():
+						return
+					}
+					defer func() { <-sem }()
+					if ctx.Err() != nil || w.ScorePaused() != "" || !w.canRunVision() {
+						return
+					}
+					w.describeOne(ctx, jb)
+				}(job)
+			}
+			wg.Wait()
 			w.scoreDirty.Store(true)
 		}
+	case w.composeBusy.Load() > 0:
+		return false
 	case rankFirst:
 		job := w.rankJobs[0]
 		w.rankJobs = w.rankJobs[1:]
@@ -343,8 +375,8 @@ func (w *Worker) scoreOne(ctx context.Context, job score.Job) {
 	}
 	// AI menjawab, walau mungkin menolak isi pasangan ini: bukti bahwa
 	// layanan sehat, dipakai handleScoreError untuk memilah error server.
-	w.scoreAnswers++
-	w.scoreLastOK = true
+	w.scoreAnswers.Add(1)
+	w.scoreLastOK.Store(true)
 	if err != nil {
 		// Jawaban tidak terbaca atau isi pasangan ditolak: mencoba lagi
 		// dengan teks yang sama tidak akan berhasil, jadi disimpan gagal.
@@ -395,19 +427,19 @@ func (w *Worker) scoreOne(ctx context.Context, job score.Job) {
 // penilaian lanjut tanpa jeda. Baris gagal dinilai lagi setelah Render atau
 // restart.
 func (w *Worker) handleScoreError(ctx context.Context, log *slog.Logger, key, what string, saveFailed func(msg string) bool, err error) {
-	lastOK := w.scoreLastOK
-	w.scoreLastOK = false
+	lastOK := w.scoreLastOK.Swap(false)
 	if !isPairTempError(err) {
 		w.pauseScoring(err)
 		return
 	}
 
+	ans := w.scoreAnswers.Load()
 	f, seen := w.tempFails[key]
 	healthy := lastOK
 	if seen {
-		healthy = w.scoreAnswers != f.answers
+		healthy = ans != f.answers
 	}
-	f.answers = w.scoreAnswers
+	f.answers = ans
 	if healthy || isSlowAnswer(err) {
 		f.n++
 	}
@@ -481,8 +513,8 @@ func (w *Worker) rankOne(ctx context.Context, job score.RankJob) {
 	}
 	// AI menjawab, walau jawabannya mungkin tidak bisa dipakai: bukti bahwa
 	// layanan sehat (lihat handleScoreError).
-	w.scoreAnswers++
-	w.scoreLastOK = true
+	w.scoreAnswers.Add(1)
+	w.scoreLastOK.Store(true)
 	if err != nil {
 		log.Warn("urutan lanjutan AI gagal untuk klip ini", "err", err)
 		if save(store.SlotRank{Error: shortenErr("Jawaban AI tidak bisa dipakai: " + err.Error())}) {
@@ -659,9 +691,9 @@ func (w *Worker) pauseScoringFor(reason string, err error) {
 	w.mu.Lock()
 	prev := w.scoreMsg
 	w.scoreMsg = msg
+	w.rankJobs, w.scoreJobs, w.visionJobs = nil, nil, nil
 	w.mu.Unlock()
 	w.scorePause.Store(time.Now().Add(scorePauseFor).UnixNano())
-	w.rankJobs, w.scoreJobs, w.visionJobs = nil, nil, nil
 	w.scoreDirty.Store(true)
 
 	// Pesan error dari package ai sudah bebas API key.

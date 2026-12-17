@@ -139,7 +139,7 @@ func (s *server) rankDrafts(ctx context.Context, id int64, req draftRankRequest,
 		if err := s.Store.SetDraftAI(ctx, id); err != nil {
 			return out, err
 		}
-		if _, vision := s.clipReviews(clips); len(vision.Waiting) > 0 {
+		if _, vision := s.clipReviews(clips, true); len(vision.Waiting) > 0 {
 			s.Worker.Wake()
 			return out, errDraftVision
 		}
@@ -428,7 +428,7 @@ func (s *server) handleAnalyzeDrafts(w http.ResponseWriter, r *http.Request) {
 		ids[i] = c.ID
 	}
 	s.Worker.RetryVision(ids...)
-	_, vision := s.clipReviews(clips)
+	_, vision := s.clipReviews(clips, true)
 	s.writeJSON(w, http.StatusOK, vision)
 }
 
@@ -568,6 +568,10 @@ func (s *server) cancelMatrixCompose(id int64, timeout time.Duration) {
 	}
 }
 
+type composeBusySetter interface {
+	SetComposeBusy(int)
+}
+
 func (s *server) handleComposeMatrix(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.pathID(w, r)
 	if !ok {
@@ -579,35 +583,54 @@ func (s *server) handleComposeMatrix(w http.ResponseWriter, r *http.Request) {
 	if !s.decodeOptionalJSON(w, r, &req) {
 		return
 	}
-	req.Instruction = trimMatrixRunes(strings.TrimSpace(req.Instruction), 1000)
+	saved, brief, status, errMsg := s.composeProjectMatrix(context.WithoutCancel(r.Context()), id, req.Instruction)
+	if errMsg != "" {
+		s.writeError(w, status, errMsg)
+		return
+	}
+	s.writeJSON(w, status, map[string]any{
+		"drafts":       saved,
+		"matrix_brief": brief,
+	})
+}
 
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Minute)
+func (s *server) composeProjectMatrix(parentCtx context.Context, id int64, instruction string) ([]store.Draft, ai.MatrixBrief, int, string) {
+	instruction = trimMatrixRunes(strings.TrimSpace(instruction), 1000)
+
+	timeout := s.ComposeTimeout
+	if timeout <= 0 {
+		timeout = 8 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 	run := &draftRun{cancel: cancel, done: make(chan struct{})}
 	if _, running := s.matrixComposing.LoadOrStore(id, run); running {
-		s.writeError(w, http.StatusConflict, "Penyusunan matriks AI masih berjalan.")
-		return
+		return nil, ai.MatrixBrief{}, http.StatusConflict, "Penyusunan matriks AI masih berjalan."
 	}
 	defer close(run.done)
 	defer s.matrixComposing.Delete(id)
+	if setter, ok := s.Worker.(composeBusySetter); ok {
+		setter.SetComposeBusy(1)
+		defer setter.SetComposeBusy(-1)
+	}
 
 	project, err := s.Store.GetProject(ctx, id)
 	if err != nil {
-		s.writeStoreError(w, err, "Proyek tidak ditemukan.")
-		return
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ai.MatrixBrief{}, http.StatusNotFound, "Proyek tidak ditemukan."
+		}
+		return nil, ai.MatrixBrief{}, http.StatusInternalServerError, "Gagal memuat data proyek."
 	}
 	clips, err := s.Store.ListClips(ctx, id)
 	if err != nil {
-		s.writeStoreError(w, err, "")
-		return
+		return nil, ai.MatrixBrief{}, http.StatusInternalServerError, "Gagal membaca daftar klip."
 	}
 	var readyClips []store.Clip
 	needTranscriptQueue := false
 	waitingTranscript := false
 	for _, c := range clips {
 		if c.Status != store.ClipReady && c.Status != store.ClipFailed {
-			s.writeError(w, http.StatusConflict, "Klip masih diproses FFmpeg. Tunggu normalisasi selesai.")
-			return
+			return nil, ai.MatrixBrief{}, http.StatusConflict, "Klip masih diproses FFmpeg. Tunggu normalisasi selesai."
 		}
 		if c.Status != store.ClipReady || c.DuplicateOf != nil || c.DurationSec <= 0 {
 			continue
@@ -624,34 +647,32 @@ func (s *server) handleComposeMatrix(w http.ResponseWriter, r *http.Request) {
 		readyClips = append(readyClips, c)
 	}
 	if needTranscriptQueue {
-		_, _ = s.Store.QueueTranscripts(ctx)
+		_, _ = s.Store.QueueProjectTranscripts(ctx, id)
 		s.Worker.Wake()
 	}
 	if waitingTranscript {
-		s.writeError(w, http.StatusConflict, "Deteksi suara dan transkrip klip masih berjalan.")
-		return
+		return nil, ai.MatrixBrief{}, http.StatusConflict, "Deteksi suara dan transkrip klip masih berjalan."
 	}
 	if s.LLMEnabled && s.ScoreVersion != "" {
 		if err := s.Store.SetDraftAI(ctx, id); err != nil {
-			s.writeStoreError(w, err, "")
-			return
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, ai.MatrixBrief{}, http.StatusNotFound, "Proyek tidak ditemukan."
+			}
+			return nil, ai.MatrixBrief{}, http.StatusInternalServerError, "Gagal memperbarui status AI proyek."
 		}
-		_, vision := s.clipReviews(clips)
+		_, vision := s.clipReviews(clips, true)
 		if vision != nil && !vision.Off && len(vision.Waiting) > 0 {
 			s.Worker.Wake()
-			s.writeError(w, http.StatusConflict, "Analisis visual timeline klip masih berjalan.")
-			return
+			return nil, ai.MatrixBrief{}, http.StatusConflict, "Analisis visual timeline klip masih berjalan."
 		}
 	}
 
 	combos := score.Combos(readyClips, nil)
 	if len(combos) == 0 {
-		s.writeError(w, http.StatusConflict, "Unggah klip siap minimal di dua bagian (Hook, Body, CTA) dulu.")
-		return
+		return nil, ai.MatrixBrief{}, http.StatusConflict, "Unggah klip siap minimal di dua bagian (Hook, Body, CTA) dulu."
 	}
-	if len(combos) > 125 {
-		s.writeError(w, http.StatusBadRequest, "Maksimal 125 kombinasi per proyek.")
-		return
+	if len(combos) > maxMatrixCombos {
+		return nil, ai.MatrixBrief{}, http.StatusBadRequest, "Maksimal 2000 kemungkinan kombinasi per proyek."
 	}
 
 	clipSig := matrixClipSig(readyClips)
@@ -725,7 +746,7 @@ func (s *server) handleComposeMatrix(w http.ResponseWriter, r *http.Request) {
 
 	brief := ai.MatrixBrief{
 		Mode:          "lokal",
-		Instruction:   req.Instruction,
+		Instruction:   instruction,
 		TotalPossible: len(combos),
 		ClipSig:       clipSig,
 		Scripts:       map[string]ai.MatrixComboScript{},
@@ -735,9 +756,9 @@ func (s *server) handleComposeMatrix(w http.ResponseWriter, r *http.Request) {
 	appliedAI := false
 	if s.LLMEnabled {
 		if composer, ok := s.DraftRanker.(matrixComposer); ok {
-			if aiBrief, kept, applied := s.composeMatrixWithLLM(ctx, composer, req.Instruction, readyClips, byID, visions, reviews, fpMap, combos, drafts, fps); applied {
+			if aiBrief, kept, applied := s.composeMatrixWithLLM(ctx, composer, instruction, readyClips, byID, visions, reviews, fpMap, combos, drafts, fps); applied {
 				brief = aiBrief
-				brief.Instruction = req.Instruction
+				brief.Instruction = instruction
 				brief.TotalPossible = len(combos)
 				brief.ComboCount = len(kept)
 				brief.ExcludedCount = max(0, len(combos)-len(kept))
@@ -756,24 +777,26 @@ func (s *server) handleComposeMatrix(w http.ResponseWriter, r *http.Request) {
 		brief.ComboCount = len(filteredDrafts)
 		brief.ExcludedCount = max(0, len(combos)-len(filteredDrafts))
 		populateLocalBriefDetails(&brief, filteredDrafts, readyClips, byID, visions, fps)
+		for _, d := range filteredDrafts {
+			sc := brief.Scripts[d.ComboKey]
+			assessment := matrixAssessment(d, ai.MatrixItemPlan{}, false, matrixJoinFacts(d, byID, visions, fpMap, fps), byID, visions)
+			sc.Assessment = &assessment
+			brief.Scripts[d.ComboKey] = sc
+		}
 	}
 
+	filteredDrafts = trimMatrixDraftsToQuota(len(combos), filteredDrafts, &brief)
 	ensureMatrixRecommendations(filteredDrafts, &brief, readyClips, byID, visions)
 
 	briefBytes, err := json.Marshal(brief)
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "Gagal menyusun ringkasan matriks.")
-		return
+		return nil, ai.MatrixBrief{}, http.StatusInternalServerError, "Gagal menyusun ringkasan matriks."
 	}
 	saved, err := s.Store.ReplaceMatrixDrafts(ctx, id, filteredDrafts, string(briefBytes))
 	if err != nil {
-		s.writeDraftError(w, err)
-		return
+		return nil, ai.MatrixBrief{}, http.StatusInternalServerError, "Gagal menyimpan draf matriks."
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{
-		"drafts":       saved,
-		"matrix_brief": brief,
-	})
+	return saved, brief, http.StatusOK, ""
 }
 
 type clipSpeechSpan struct {
@@ -1001,7 +1024,7 @@ func newMatrixRejectionFilter(rejections []ai.MatrixRejection, validBucket map[s
 			}
 		}
 		switch {
-		case len(toks) == 1 || r.Kind == "klip" || allSameBucket:
+		case len(toks) == 1 || allSameBucket:
 			for _, tok := range toks {
 				f.clips[tok] = true
 			}
@@ -1174,9 +1197,10 @@ func (s *server) composeMatrixWithLLM(
 	}
 
 	type comboSpec struct {
-		ID       int      `json:"id"`
-		Code     string   `json:"kode"`
-		Segments []string `json:"segmen"`
+		ID       int              `json:"id"`
+		Code     string           `json:"kode"`
+		Segments []string         `json:"segmen"`
+		Joins    []matrixJoinFact `json:"sambungan,omitempty"`
 	}
 	const batchSize = 45
 	var finalBrief ai.MatrixBrief
@@ -1185,17 +1209,27 @@ func (s *server) composeMatrixWithLLM(
 	clipScripts := make(map[string]ai.MatrixSegmentScript)
 	rejSeen := make(map[string]bool)
 	appliedAny := false
+	scorer, canScore := composer.(matrixItemScorer)
+	joinFacts := make([][]matrixJoinFact, len(combos))
+	comboLabels := make([][]string, len(combos))
+	for i := range combos {
+		joinFacts[i] = matrixJoinFacts(candidates[i], byID, visions, fpMap, fps)
+		labels := make([]string, len(combos[i].ClipIDs))
+		for j, cid := range combos[i].ClipIDs {
+			labels[j] = byID[cid].Label
+		}
+		comboLabels[i] = labels
+	}
+	if len(combos) > largeMatrixThreshold {
+		return s.composeLargeMatrix(ctx, composer, scorer, canScore, instruction, clipList, validBucket, byBucket, combos, candidates, comboLabels, joinFacts, readyClips, byID, visions, fps)
+	}
 
 	for start := 0; start < len(combos); start += batchSize {
 		end := min(start+batchSize, len(combos))
 		batch := make([]comboSpec, 0, end-start)
 		codeToIdx := make(map[string]int, end-start)
 		for i := start; i < end; i++ {
-			labels := make([]string, len(combos[i].ClipIDs))
-			for j, cid := range combos[i].ClipIDs {
-				labels[j] = byID[cid].Label
-			}
-			batch = append(batch, comboSpec{ID: i + 1, Code: combos[i].Label, Segments: labels})
+			batch = append(batch, comboSpec{ID: i + 1, Code: combos[i].Label, Segments: comboLabels[i], Joins: joinFacts[i]})
 			codeToIdx[normalizeComboCode(combos[i].Label)] = i
 		}
 		reqBody := map[string]any{
@@ -1249,6 +1283,15 @@ func (s *server) composeMatrixWithLLM(
 		}
 		hasStructuredFormulas := len(formulaSpecs) > 0
 		rejFilter := newMatrixRejectionFilter(finalBrief.Rejections, validBucket)
+		if hasStructuredFormulas {
+			for _, sp := range formulaSpecs {
+				for _, set := range sp.allowed {
+					for lbl := range set {
+						delete(rejFilter.clips, lbl)
+					}
+				}
+			}
+		}
 
 		matchedPlans := make(map[int]ai.MatrixItemPlan, len(res.Items))
 		for _, it := range res.Items {
@@ -1286,15 +1329,20 @@ func (s *server) composeMatrixWithLLM(
 			}
 		}
 
+		type keptCombo struct {
+			idx    int
+			plan   ai.MatrixItemPlan
+			scored bool
+		}
+		var kept []keptCombo
 		for i := start; i < end; i++ {
 			plan, ok := matchedPlans[i]
+			scored := ok && plan.Score > 0
 			var matchedSpec parsedFormulaSpec
 			hasSpec := false
 			if hasStructuredFormulas {
 				matchedSpec, hasSpec = matchAnyFormula(combos[i], formulaSpecs, byID)
-				if ok && !hasSpec && !rejFilter.blocked(combos[i], byID) {
-					ok = true
-				} else if !ok && hasSpec {
+				if !ok && hasSpec {
 					ok = true
 					plan = ai.MatrixItemPlan{
 						Formula: matchedSpec.name,
@@ -1324,27 +1372,67 @@ func (s *server) composeMatrixWithLLM(
 					continue
 				}
 			}
+			kept = append(kept, keptCombo{idx: i, plan: plan, scored: scored})
+		}
 
+		if canScore {
+			var missing []matrixScoreSpec
+			for _, k := range kept {
+				if !k.scored {
+					missing = append(missing, matrixScoreSpec{Code: combos[k.idx].Label, Formula: k.plan.Formula, Segments: comboLabels[k.idx], Joins: joinFacts[k.idx]})
+				}
+			}
+			if len(missing) > 0 {
+				got := s.scoreMissingMatrixItems(ctx, scorer, finalBrief, clipList, missing)
+				for n := range kept {
+					if kept[n].scored {
+						continue
+					}
+					p, found := got[normalizeComboCode(combos[kept[n].idx].Label)]
+					if !found {
+						continue
+					}
+					if p.Formula == "" {
+						p.Formula = kept[n].plan.Formula
+					}
+					if p.Caption == "" {
+						p.Caption = kept[n].plan.Caption
+					}
+					if p.Reason == "" {
+						p.Reason = kept[n].plan.Reason
+					}
+					kept[n].plan = p
+					kept[n].scored = true
+				}
+			}
+		}
+
+		for _, k := range kept {
+			i, plan := k.idx, k.plan
 			d := candidates[i]
 			d.Segments = slices.Clone(d.Segments)
 			for sIdx := range d.Segments {
 				d.Segments[sIdx].Layers = slices.Clone(d.Segments[sIdx].Layers)
 			}
-			if plan.Score > 0 {
+			d.Score = 0
+			if k.scored {
 				d.Score = plan.Score
-			} else if fpMap != nil {
-				d.Score, _ = scoreMatrixDraftLocal(d, byID, visions, fpMap, fps)
 			}
-			d.Recommended = plan.Recommended
+			d.Recommended = k.scored && plan.Recommended
 			if plan.Title != "" {
 				d.Name = trimMatrixRunes(combos[i].Label+" · "+plan.Title, 100)
 			} else {
 				d.Name = combos[i].Label
 			}
-			if plan.Reason != "" {
+			switch {
+			case plan.Reason != "":
 				d.Reason = trimMatrixRunes(plan.Reason, 220)
+			case !k.scored:
+				d.Reason = "Belum dinilai AI satu per satu."
 			}
 			comboScript := applyMatrixEffects(&d, plan, clipScripts, fps, readyClips, byID, visions)
+			assessment := matrixAssessment(d, plan, k.scored, joinFacts[i], byID, visions)
+			comboScript.Assessment = &assessment
 			finalBrief.Scripts[d.ComboKey] = comboScript
 			filteredDrafts = append(filteredDrafts, d)
 		}
@@ -1881,6 +1969,9 @@ func ensureMatrixRecommendations(drafts []store.Draft, brief *ai.MatrixBrief, re
 	}
 	if recCount == 0 {
 		for k := 0; k < maxRec && k < len(order); k++ {
+			if drafts[order[k]].Score <= 0 {
+				break
+			}
 			drafts[order[k]].Recommended = true
 		}
 	} else if recCount > maxRec {

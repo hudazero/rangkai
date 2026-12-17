@@ -8,3 +8,4 @@
 # Rahasia lokal (API key, dll.)
 .env
 /.claude/
+/web/ui/node_modules/
